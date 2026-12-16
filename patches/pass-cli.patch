@@ -1,0 +1,3414 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b2c4e0c..5ec4a8b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1114,16 +1114,6 @@ dependencies = [
+  "crossbeam-utils",
+ ]
+ 
+-[[package]]
+-name = "console_error_panic_hook"
+-version = "0.1.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
+-dependencies = [
+- "cfg-if",
+- "wasm-bindgen",
+-]
+-
+ [[package]]
+ name = "const-oid"
+ version = "0.9.6"
+@@ -4342,47 +4332,6 @@ dependencies = [
+  "tokio",
+ ]
+ 
+-[[package]]
+-name = "pass-mobile-sdk"
+-version = "2.4.2"
+-dependencies = [
+- "anyhow",
+- "async-trait",
+- "pass",
+- "serde",
+- "serde_json",
+- "tracing",
+- "tracing-subscriber",
+- "uniffi",
+-]
+-
+-[[package]]
+-name = "pass-uniffi-bindgen"
+-version = "2.4.2"
+-dependencies = [
+- "uniffi",
+-]
+-
+-[[package]]
+-name = "pass-web-sdk"
+-version = "2.4.2"
+-dependencies = [
+- "anyhow",
+- "async-trait",
+- "console_error_panic_hook",
+- "js-sys",
+- "pass",
+- "send_wrapper",
+- "serde",
+- "serde-wasm-bindgen",
+- "time",
+- "tracing",
+- "tracing-subscriber",
+- "tsify",
+- "wasm-bindgen",
+- "wasm-bindgen-futures",
+-]
+-
+ [[package]]
+ name = "passkey"
+ version = "0.5.0"
+@@ -5997,15 +5946,6 @@ dependencies = [
+  "serde_core",
+ ]
+ 
+-[[package]]
+-name = "send_wrapper"
+-version = "0.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
+-dependencies = [
+- "futures-core",
+-]
+-
+ [[package]]
+ name = "serde"
+ version = "1.0.229"
+@@ -7243,9 +7183,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "76407f5f396a2c949a069eff4a9fca9ce462410eb872bffef4c2b7b89804a77a"
+ dependencies = [
+  "anyhow",
+- "camino",
+  "cargo_metadata",
+- "clap",
+  "uniffi_bindgen",
+  "uniffi_core",
+  "uniffi_macros",
+diff --git a/pass-cli/Cargo.toml b/pass-cli/Cargo.toml
+index c1ac6ab..ef3cf74 100644
+--- a/pass-cli/Cargo.toml
++++ b/pass-cli/Cargo.toml
+@@ -76,3 +76,6 @@ tempfile.workspace = true
+ default = []
+ internal = ["tempfile"]
+ no-login-restriction = []
++
++# Native ProtonX product protocol. This does not alter the default CLI policy.
++protonx-desktop = ["pass/protonx-native"]
+diff --git a/pass-cli/src/auth/terminal_event_handler.rs b/pass-cli/src/auth/terminal_event_handler.rs
+index 351ad0e..eb35728 100644
+--- a/pass-cli/src/auth/terminal_event_handler.rs
++++ b/pass-cli/src/auth/terminal_event_handler.rs
+@@ -24,7 +24,22 @@ pub struct TerminalEventHandler;
+ 
+ #[async_trait::async_trait]
+ impl AuthEventHandler for TerminalEventHandler {
++    fn web_login_child_client_id(&self) -> &str {
++        if crate::protonx::policy().requires_cli_eligibility { "cli-pass" } else { "macos-pass" }
++    }
+     async fn on_web_login_url_generated(&self, url: &str) -> Result<()> {
++        if std::env::var("PROTONX_NATIVE").as_deref() == Ok("1") {
++            // Fork URLs contain a one-use code and decryption key. Only send
++            // them through the private native challenge pipe, never stdout.
++            use std::io::Write;
++            let mut stderr = std::io::stderr().lock();
++            writeln!(stderr, "PROTONX:{}", serde_json::json!({"prompt": "Complete Proton sign-in", "secure": false, "url": url}))?;
++            stderr.flush()?;
++            drop(stderr);
++            let reply = crate::utils::read_native_reply(&mut std::io::stdin().lock())?;
++            anyhow::ensure!(reply == "started", "Native web authentication cancelled");
++            return Ok(());
++        }
+         println!("\nPlease open the following URL in your browser to complete authentication:");
+         println!("\n{}\n", url);
+         println!("Waiting for authentication to complete...");
+@@ -57,6 +72,9 @@ impl AuthEventHandler for TerminalEventHandler {
+     }
+ 
+     async fn on_error(&self, message: &str) -> Result<()> {
++        if message == "Your account cannot login interactively. Use web login instead" {
++            crate::utils::report_native_error("interactiveUnsupported", None, None);
++        }
+         eprintln!("{}", message);
+         eprintln!("Make sure the password you entered is the right one.");
+         Ok(())
+diff --git a/pass-cli/src/client.rs b/pass-cli/src/client.rs
+index f6909c3..2575108 100644
+--- a/pass-cli/src/client.rs
++++ b/pass-cli/src/client.rs
+@@ -34,7 +34,6 @@ use std::path::PathBuf;
+ use std::sync::Arc;
+ use zeroize::Zeroizing;
+ 
+-const APP_NAME: &str = "cli-pass";
+ 
+ const PASSWORD_ENV_VAR: &str = "PROTON_PASS_PASSWORD";
+ const PASSWORD_FILE_ENV_VAR: &str = "PROTON_PASS_PASSWORD_FILE";
+@@ -126,7 +125,7 @@ pub fn get_username() -> anyhow::Result<String> {
+ }
+ 
+ fn default_app_header() -> String {
+-    format!("{}@{}", APP_NAME, env!("CARGO_PKG_VERSION"))
++    crate::protonx::policy().api_header.to_string()
+ }
+ 
+ pub fn get_app_header() -> String {
+@@ -166,8 +165,8 @@ pub async fn get_client(
+         debug_config: debug_config_from_env(),
+         app_header: get_app_header(),
+         post_login_config: pass::auth::PostLoginConfig::default(),
+-        product_name: "Pass".to_string(),
+-        product_version: env!("CARGO_PKG_VERSION").to_string(),
++        product_name: crate::protonx::policy().product_name.to_string(),
++        product_version: crate::protonx::policy().product_version.to_string(),
+         locale: Some(detect_locale()),
+     };
+ 
+diff --git a/pass-cli/src/commands/item/list.rs b/pass-cli/src/commands/item/list.rs
+index e058ce4..023a10e 100644
+--- a/pass-cli/src/commands/item/list.rs
++++ b/pass-cli/src/commands/item/list.rs
+@@ -61,7 +61,7 @@ impl From<&ItemContent> for ItemType {
+ 
+ // Fields here must never carry user-provided secret material (no content, note, extra_fields).
+ #[derive(serde::Serialize)]
+-struct ItemSummary {
++pub(crate) struct ItemSummary {
+     id: ItemId,
+     share_id: ShareId,
+     vault_id: VaultId,
+@@ -73,6 +73,7 @@ struct ItemSummary {
+     folder_id: Option<FolderId>,
+     title: String,
+     item_type: ItemType,
++    has_totp: bool,
+ }
+ 
+ impl From<&Item> for ItemSummary {
+@@ -88,6 +89,7 @@ impl From<&Item> for ItemSummary {
+             folder_id: item.folder_id.clone(),
+             title: item.content.title.clone(),
+             item_type: ItemType::from(&item.content.content),
++            has_totp: matches!(&item.content.content, ItemContent::Login(login) if !login.totp_uri.is_empty()),
+         }
+     }
+ }
+@@ -422,6 +424,20 @@ mod tests {
+         assert!(matches!(summary.item_type, ItemType::Login));
+     }
+ 
++    #[test]
++    fn totp_summary_exposes_presence_without_uri_or_credentials() {
++        let item = make_item(ItemContent::Login(LoginItem {
++            email: "SYNTHETIC-email".to_string(), username: "SYNTHETIC-username".to_string(),
++            password: "SYNTHETIC-password".to_string(), urls: vec![],
++            totp_uri: "otpauth://totp/SYNTHETIC-secret".to_string(), passkeys: vec![], autofill_urls: vec![],
++        }));
++        let summary = ItemSummary::from(&item);
++        let json = serde_json::to_string(&summary).unwrap();
++        assert!(summary.has_totp);
++        assert!(!json.contains("SYNTHETIC"));
++        assert!(!json.contains("totp_uri"));
++    }
++
+     #[test]
+     fn summary_has_no_secrets_field() {
+         // ItemSummary must NOT contain a `content` field (which would hold secrets).
+diff --git a/pass-cli/src/commands/item/update.rs b/pass-cli/src/commands/item/update.rs
+index f4d1d5a..49e2b2b 100644
+--- a/pass-cli/src/commands/item/update.rs
++++ b/pass-cli/src/commands/item/update.rs
+@@ -46,6 +46,12 @@ pub async fn run(
+     item_query: ItemQuery,
+     fields: Vec<String>,
+ ) -> Result<()> {
++    let fields = if std::env::var("PROTONX_NATIVE").as_deref() == Ok("1") && fields == ["@stdin"] {
++        use std::io::Read;
++        let mut input = zeroize::Zeroizing::new(String::new());
++        std::io::stdin().read_to_string(&mut input)?;
++        serde_json::from_str::<Vec<String>>(&input)?
++    } else { fields };
+     let parsed_fields = parse_fields(fields)?;
+ 
+     if parsed_fields.is_empty() {
+diff --git a/pass-cli/src/commands/login.rs b/pass-cli/src/commands/login.rs
+index 8bfe858..f57085f 100644
+--- a/pass-cli/src/commands/login.rs
++++ b/pass-cli/src/commands/login.rs
+@@ -47,10 +47,12 @@ pub(crate) async fn after_login(
+     key: FirstTimeSetupKey,
+     store: Arc<RwLock<PassSessionStore>>,
+ ) -> Result<()> {
+-    let login_allowed = is_login_allowed(client)
++    // This check belongs to the CLI product. The native desktop helper uses
++    // the desktop API protocol and retains all server-enforced Pass limits.
++    if crate::protonx::policy().requires_cli_eligibility && !is_login_allowed(client)
+         .await
+-        .context("Error checking login permissions")?;
+-    if !login_allowed {
++        .context("Error checking login permissions")? {
++        crate::utils::report_native_error("eligibility", None, None);
+         eprintln!("Your account is not yet allowed to use our CLI");
+         client.logout().await?;
+         crate::commands::logout::force_logout().await?;
+diff --git a/pass-cli/src/features/keyring.rs b/pass-cli/src/features/keyring.rs
+index 2fed7a9..5673a84 100644
+--- a/pass-cli/src/features/keyring.rs
++++ b/pass-cli/src/features/keyring.rs
+@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
+ use std::path::PathBuf;
+ use tokio::sync::RwLock;
+ 
+-const KEYRING_SERVICE_NAME: &str = "ProtonPassCLI";
++const KEYRING_SERVICE_NAME: &str = "org.kevb.ProtonX.Pass";
+ const KEYRING_CREDENTIAL_NAME: &str = "cli-local-key";
+ const XOR_KEY_LENGTH: usize = 32;
+ 
+diff --git a/pass-cli/src/main.rs b/pass-cli/src/main.rs
+index 5530278..0031a8f 100644
+--- a/pass-cli/src/main.rs
++++ b/pass-cli/src/main.rs
+@@ -40,6 +40,11 @@ mod env_config;
+ mod features;
+ mod helpers;
+ mod logs;
++#[cfg(feature = "protonx-desktop")]
++mod native_ui;
++#[cfg(feature = "protonx-desktop")]
++mod native_cache;
++mod protonx;
+ mod storage;
+ mod telemetry;
+ mod utils;
+@@ -167,6 +172,53 @@ enum Commands {
+         #[command(subcommand)]
+         command: commands::share::ShareCommands,
+     },
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-capabilities", hide = true)]
++    NativeCapabilities,
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-snapshot", hide = true)]
++    NativeSnapshot,
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-calendar-handoff", hide = true)]
++    NativeCalendarHandoff,
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-cache-snapshot", hide = true)]
++    NativeCacheSnapshot,
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-cache-detail", hide = true)]
++    NativeCacheDetail {
++        #[arg(long)] generation: String,
++        #[arg(long)] share_id: String,
++        #[arg(long)] item_id: String,
++    },
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-create", hide = true)]
++    NativeCreate {
++        #[arg(long)]
++        share_id: String,
++    },
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-alias-options", hide = true)]
++    NativeAliasOptions { #[arg(long)] share_id: String },
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-alias-create", hide = true)]
++    NativeAliasCreate { #[arg(long)] share_id: String },
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-edit", hide = true)]
++    NativeEdit {
++        #[arg(long)]
++        share_id: String,
++        #[arg(long)]
++        item_id: String,
++    },
++    #[cfg(feature = "protonx-desktop")]
++    #[command(name = "native-totp", hide = true)]
++    NativeTotp {
++        #[arg(long)]
++        share_id: String,
++        #[arg(long)]
++        item_id: String,
++    },
+     #[command(about = "User operations")]
+     User {
+         #[command(subcommand)]
+@@ -229,13 +281,41 @@ impl Commands {
+ #[tokio::main]
+ async fn main() -> Result<()> {
+     if let Err(e) = run().await {
++        #[cfg(feature = "protonx-desktop")]
++        if e.downcast_ref::<pass::NativeRevisionConflict>().is_some() {
++            utils::report_native_error("conflict", None, None);
++        }
++        #[cfg(feature = "protonx-desktop")]
++        if e.downcast_ref::<native_cache::CacheUnavailable>().is_some() {
++            utils::report_native_error("cacheUnavailable", None, None);
++        }
+         if e.is_session_invalidated() {
++            utils::report_native_error("sessionInvalidated", None, None);
+             eprintln!(
+                 "Your session has been invalidated and you have been logged out automatically."
+             );
+             eprintln!("Please log in again with: pass login");
+             std::process::exit(1);
+         }
++        if let Some(error) = e
++            .chain()
++            .find_map(|source| source.downcast_ref::<muon::Error>())
++        {
++            let failure = match error.kind() {
++                muon::ErrorKind::Tls => "tls",
++                muon::ErrorKind::Resolve
++                | muon::ErrorKind::Dial
++                | muon::ErrorKind::Connect
++                | muon::ErrorKind::Send => "network",
++                muon::ErrorKind::Auth => "authentication",
++                _ => "operation",
++            };
++            utils::report_native_error(
++                failure,
++                error.http_code().map(|code| code.as_u16()),
++                error.proton_error_code(),
++            );
++        }
+         return Err(e);
+     }
+ 
+@@ -245,6 +325,12 @@ async fn main() -> Result<()> {
+ async fn run() -> Result<()> {
+     logs::setup_logs();
+     let cli = Cli::parse();
++    if !crate::protonx::policy().requires_cli_eligibility
++        && !cli.command.is_native_desktop_supported()
++    {
++        crate::utils::report_native_error("operation", None, None);
++        anyhow::bail!("This command is not exposed by the native desktop helper");
++    }
+ 
+     if cli.command.is_force_logout() {
+         return commands::logout::force_logout().await;
+@@ -260,10 +346,12 @@ async fn run() -> Result<()> {
+ 
+     // Check for updates in the background (non-blocking, weekly check)
+     // This runs for all commands except update itself to avoid recursion
+-    if !matches!(
+-        cli.command,
+-        Commands::Update { .. } | Commands::Completions { .. }
+-    ) {
++    if std::env::var("PROTONX_NATIVE").as_deref() != Ok("1")
++        && !matches!(
++            cli.command,
++            Commands::Update { .. } | Commands::Completions { .. }
++        )
++    {
+         let _ = commands::update::check_for_updates_background(&base_dir).await;
+     }
+ 
+@@ -275,6 +363,35 @@ async fn run() -> Result<()> {
+     let (client, store) = client::get_client(base_dir.clone(), client_features.clone())
+         .await
+         .context("Error getting client")?;
++    #[cfg(feature = "protonx-desktop")]
++    if !crate::protonx::policy().requires_cli_eligibility {
++        use commands::item::ItemCommands;
++        // Deliberately before SDK construction, event bootstrap and telemetry.
++        // These local-only commands must never issue an API request.
++        match &cli.command {
++            Commands::NativeCacheSnapshot | Commands::NativeCacheDetail { .. } => {
++                let (user, session) = native_cache::session_binding(&store)?;
++                let now = jiff::Timestamp::now().as_second();
++                let db = &client_features.database_manager;
++                let value = match &cli.command {
++                    Commands::NativeCacheSnapshot => native_cache::snapshot(db, user, session, now).await?
++                        .unwrap_or(serde_json::Value::Null),
++                    Commands::NativeCacheDetail { generation, share_id, item_id } =>
++                        native_cache::detail(db, user, session, now, generation.clone(), share_id.clone(), item_id.clone()).await?,
++                    _ => unreachable!(),
++                };
++                println!("{}", serde_json::to_string(&value)?);
++                return Ok(());
++            }
++            Commands::Login { .. } | Commands::NativeCreate { .. } | Commands::NativeAliasCreate { .. } | Commands::NativeEdit { .. } |
++            Commands::Item { command: ItemCommands::Create { .. } | ItemCommands::Update { .. } |
++                ItemCommands::Trash { .. } | ItemCommands::Untrash { .. } } => {
++                // An uncertain write must never leave a reusable pre-write cache.
++                native_cache::clear(&client_features.database_manager).await?;
++            }
++            _ => {}
++        }
++    }
+     match &cli.command {
+         Commands::Login {
+             username,
+@@ -375,6 +492,33 @@ async fn run() -> Result<()> {
+         .await;
+ 
+     match cli.command {
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeCalendarHandoff => native_ui::calendar_handoff(client).await,
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeSnapshot => native_ui::snapshot(client, native_cache::session_binding(&store)?).await,
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeTotp { share_id, item_id } => {
++            native_ui::totp(client, share_id, item_id).await
++        }
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeCreate { share_id } => native_ui::create(client, share_id).await,
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeAliasOptions { share_id } => native_ui::alias_options(client, share_id).await,
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeAliasCreate { share_id } => native_ui::alias_create(client, share_id).await,
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeEdit { share_id, item_id } => {
++            native_ui::edit(client, share_id, item_id).await
++        }
++        #[cfg(feature = "protonx-desktop")]
++        Commands::NativeCapabilities => {
++            if protonx::policy().requires_cli_eligibility {
++                return Err(anyhow!("Native desktop transport required"));
++            }
++            let plan = client.get_user_access().await?.plan;
++            println!("{}", serde_json::json!({"totp_limit": plan.totp_limit}));
++            Ok(())
++        }
+         Commands::Logout { .. } => commands::logout::run(client).await,
+         Commands::Info { output } => commands::info::run(client, base_dir, output, store).await,
+         Commands::Inject {
+@@ -407,3 +551,181 @@ async fn run() -> Result<()> {
+         _ => Ok(()),
+     }
+ }
++
++// A desktop protocol identity does not expose the CLI product's automation,
++// agents, export, PAT, permanent deletion or process-injection surface.
++impl Commands {
++    fn is_native_desktop_supported(&self) -> bool {
++        use commands::item::{ItemCommands, create::CreateCommands};
++        match self {
++            Self::Login {
++                username: None,
++                pat: None,
++                ..
++            }
++            | Self::Logout { .. } => true,
++            Self::Vault {
++                command: commands::vault::VaultCommands::List { .. },
++            } => true,
++            Self::Item { command } => match command {
++                ItemCommands::List {
++                    show_secrets: false,
++                    ..
++                }
++                | ItemCommands::View {
++                    uri: None,
++                    field: None,
++                    ..
++                }
++                | ItemCommands::Trash { .. }
++                | ItemCommands::Untrash { .. } => true,
++                ItemCommands::Create {
++                    create_command: CreateCommands::Login { .. } | CreateCommands::Note { .. },
++                } => true,
++                ItemCommands::Update { fields, .. } => fields == &["@stdin"],
++                _ => false,
++            },
++            #[cfg(feature = "protonx-desktop")]
++            Self::NativeCapabilities
++            | Self::NativeSnapshot
++            | Self::NativeCalendarHandoff
++            | Self::NativeCacheSnapshot
++            | Self::NativeCacheDetail { .. }
++            | Self::NativeCreate { .. }
++            | Self::NativeAliasOptions { .. }
++            | Self::NativeAliasCreate { .. }
++            | Self::NativeEdit { .. }
++            | Self::NativeTotp { .. } => true,
++            _ => false,
++        }
++    }
++}
++
++#[cfg(test)]
++mod native_command_tests {
++    use super::*;
++    #[test]
++    fn desktop_rejects_cli_automation_and_bulk_secret_output() {
++        for args in [
++            vec!["pass-cli", "run", "--", "env"],
++            vec![
++                "pass-cli",
++                "item",
++                "list",
++                "--output",
++                "json",
++                "--show-secrets",
++            ],
++            vec![
++                "pass-cli",
++                "item",
++                "delete",
++                "--share-id",
++                "synthetic",
++                "--item-id",
++                "synthetic",
++            ],
++            vec!["pass-cli", "login", "--pat", "synthetic"],
++            vec![
++                "pass-cli",
++                "item",
++                "view",
++                "pass://synthetic/synthetic/totp",
++            ],
++            vec![
++                "pass-cli",
++                "item",
++                "update",
++                "--field",
++                "password=synthetic",
++            ],
++        ] {
++            assert!(
++                !Cli::try_parse_from(args)
++                    .unwrap()
++                    .command
++                    .is_native_desktop_supported()
++            );
++        }
++    }
++    #[cfg(feature = "protonx-desktop")]
++    #[test]
++    fn native_snapshot_and_editor_commands_are_desktop_only() {
++        for args in [
++            vec!["pass-cli", "native-snapshot"],
++            vec!["pass-cli", "native-calendar-handoff"],
++            vec!["pass-cli", "native-cache-snapshot"],
++            vec!["pass-cli", "native-cache-detail", "--generation", "synthetic", "--share-id", "synthetic", "--item-id", "synthetic"],
++            vec![
++                "pass-cli",
++                "native-totp",
++                "--share-id",
++                "synthetic",
++                "--item-id",
++                "synthetic",
++            ],
++            vec!["pass-cli", "native-create", "--share-id", "synthetic"],
++            vec![
++                "pass-cli",
++                "native-edit",
++                "--share-id",
++                "synthetic",
++                "--item-id",
++                "synthetic",
++            ],
++        ] {
++            assert!(
++                Cli::try_parse_from(args)
++                    .unwrap()
++                    .command
++                    .is_native_desktop_supported()
++            );
++        }
++    }
++    #[cfg(not(feature = "protonx-desktop"))]
++    #[test]
++    fn original_cli_does_not_expose_native_commands() {
++        assert!(Cli::try_parse_from(["pass-cli", "native-snapshot"]).is_err());
++        assert!(Cli::try_parse_from(["pass-cli", "native-calendar-handoff"]).is_err());
++        assert!(Cli::try_parse_from(["pass-cli", "native-alias-options", "--share-id", "synthetic"]).is_err());
++        assert!(Cli::try_parse_from(["pass-cli", "native-alias-create", "--share-id", "synthetic"]).is_err());
++        assert!(
++            Cli::try_parse_from(["pass-cli", "native-create", "--share-id", "synthetic"]).is_err()
++        );
++    }
++    #[test]
++    fn desktop_accepts_native_ui_contracts() {
++        for args in [
++            vec!["pass-cli", "login"],
++            vec!["pass-cli", "login", "--interactive"],
++            vec!["pass-cli", "vault", "list", "--output", "json"],
++            vec![
++                "pass-cli",
++                "item",
++                "list",
++                "--share-id",
++                "synthetic",
++                "--output",
++                "json",
++            ],
++            vec![
++                "pass-cli",
++                "item",
++                "update",
++                "--share-id",
++                "synthetic",
++                "--item-id",
++                "synthetic",
++                "--field",
++                "@stdin",
++            ],
++        ] {
++            assert!(
++                Cli::try_parse_from(args)
++                    .unwrap()
++                    .command
++                    .is_native_desktop_supported()
++            );
++        }
++    }
++}
+diff --git a/pass-cli/src/native_cache.rs b/pass-cli/src/native_cache.rs
+new file mode 100644
+index 0000000..e13147f
+--- /dev/null
++++ b/pass-cli/src/native_cache.rs
+@@ -0,0 +1,616 @@
++// Copyright (c) 2026 ProtonX contributors. GPL-3.0-or-later.
++// Local-only, read-only cache API. This module has no network client or write queue.
++use anyhow::{Context, Result, ensure};
++use pass::{NativeOfflineItem, PlanType};
++use pass_db::{
++    DatabaseManager,
++    rusqlite::{OptionalExtension, params},
++};
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++
++pub fn session_binding(
++    store: &std::sync::Arc<parking_lot::RwLock<pass::auth::PassSessionStore>>,
++) -> Result<(String, String)> {
++    use sha2::{Digest, Sha256};
++    let store = store.read();
++    ensure!(!store.needs_extra_password(), CacheUnavailable);
++    let auth = store.auth.lock();
++    let auth = auth.as_ref().ok_or(CacheUnavailable)?;
++    let user = auth.user_id().ok_or(CacheUnavailable)?.to_owned();
++    let uid = auth.uid().ok_or(CacheUnavailable)?;
++    ensure!(auth.has_scope("pass"), CacheUnavailable);
++    Ok((user, hex::encode(Sha256::digest(uid.as_bytes()))))
++}
++
++pub const CACHE_TTL: i64 = 24 * 60 * 60;
++const MAX_HEADER_BYTES: usize = 8 * 1024 * 1024;
++const MAX_ITEM_BYTES: usize = 2 * 1024 * 1024;
++const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
++const MAX_ITEMS: usize = 20_000;
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Header {
++    pub schema: u32,
++    pub user_id: String,
++    pub session_id: String,
++    pub plan: PlanType,
++    pub saved_at: i64,
++    pub expires_at: i64,
++    pub generation: String,
++    pub snapshot: Value,
++}
++
++/// Unknown/managed policies are denied. End/trial dates further bound our lease.
++/// A local lease cannot discover server revocation until reconnecting.
++pub fn expiry(plan: &pass::PassPlan, now: i64) -> Option<i64> {
++    if plan.plan_type != PlanType::Plus {
++        return None;
++    }
++    let mut end = now.checked_add(CACHE_TTL)?;
++    for bound in [plan.subscription_end, plan.trial_end]
++        .into_iter()
++        .flatten()
++    {
++        if bound > 0 {
++            end = end.min(i64::try_from(bound).ok()?);
++        }
++    }
++    (end > now).then_some(end)
++}
++
++impl Header {
++    fn valid(&self, user: &str, session: &str, now: i64) -> bool {
++        self.schema == 1
++            && self.user_id == user
++            && self.session_id == session
++            && self.plan == PlanType::Plus
++            && uuid::Uuid::parse_str(&self.generation).is_ok()
++            && self.saved_at > 0
++            && now >= self.saved_at
++            && now < self.expires_at
++            && self.expires_at > self.saved_at
++            && self.expires_at - self.saved_at <= CACHE_TTL
++    }
++}
++
++#[derive(Debug)]
++pub struct CacheUnavailable;
++impl std::fmt::Display for CacheUnavailable {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("Saved vault is unavailable; refresh online")
++    }
++}
++impl std::error::Error for CacheUnavailable {}
++
++async fn connection(db: &DatabaseManager) -> Result<pass_db::DbConnection> {
++    let conn = db.get_connection().await?;
++    conn.interact_blocking(|conn| {
++        conn.busy_timeout(std::time::Duration::from_secs(5))?;
++        conn.execute_batch(
++            "CREATE TABLE IF NOT EXISTS protonx_cache_header (
++            singleton INTEGER PRIMARY KEY CHECK(singleton = 1), payload BLOB NOT NULL);
++            CREATE TABLE IF NOT EXISTS protonx_cache_items (
++            share_id TEXT NOT NULL, item_id TEXT NOT NULL, payload BLOB NOT NULL,
++            PRIMARY KEY (share_id, item_id));",
++        )
++    })?;
++    Ok(conn)
++}
++
++pub async fn clear(db: &DatabaseManager) -> Result<()> {
++    let conn = connection(db).await?;
++    conn.interact_blocking(|conn| -> Result<()> {
++        let tx = conn.unchecked_transaction()?;
++        tx.execute("DELETE FROM protonx_cache_header", [])?;
++        tx.execute("DELETE FROM protonx_cache_items", [])?;
++        tx.commit()?;
++        Ok(())
++    })
++}
++
++/// One atomic generation, so interrupted refresh cannot publish a partial vault.
++pub async fn replace(
++    db: &DatabaseManager,
++    header: Header,
++    records: Vec<NativeOfflineItem>,
++) -> Result<()> {
++    ensure!(
++        header.valid(&header.user_id, &header.session_id, header.saved_at),
++        "Invalid cache lease"
++    );
++    ensure!(records.len() <= MAX_ITEMS, "Saved vault is too large");
++    let header = serde_json::to_vec(&header)?;
++    ensure!(
++        header.len() <= MAX_HEADER_BYTES,
++        "Saved metadata is too large"
++    );
++    let mut size = header.len();
++    let mut rows = Vec::with_capacity(records.len());
++    for record in records {
++        let data = zeroize::Zeroizing::new(serde_json::to_vec(&record)?);
++        ensure!(data.len() <= MAX_ITEM_BYTES, "Saved item is too large");
++        size += data.len();
++        ensure!(size <= MAX_CACHE_BYTES, "Saved vault is too large");
++        rows.push((record.share_id.to_string(), record.id.to_string(), data));
++    }
++    let conn = connection(db).await?;
++    conn.interact_blocking(move |conn| -> Result<()> {
++        let tx = conn.unchecked_transaction()?;
++        tx.execute("DELETE FROM protonx_cache_items", [])?;
++        tx.execute("DELETE FROM protonx_cache_header", [])?;
++        tx.execute(
++            "INSERT INTO protonx_cache_header VALUES (1, ?1)",
++            params![header],
++        )?;
++        for (share, item, data) in rows {
++            tx.execute(
++                "INSERT INTO protonx_cache_items VALUES (?1, ?2, ?3)",
++                params![share, item, data.as_slice()],
++            )?;
++        }
++        tx.commit()?;
++        Ok(())
++    })
++}
++
++fn read_header(
++    conn: &pass_db::rusqlite::Connection,
++    user: &str,
++    session: &str,
++    now: i64,
++) -> Result<Option<Header>> {
++    let raw: Option<Vec<u8>> = conn
++        .query_row(
++            "SELECT payload FROM protonx_cache_header WHERE singleton=1 AND length(payload)<=?1",
++            params![MAX_HEADER_BYTES as i64],
++            |row| row.get(0),
++        )
++        .optional()?;
++    let Some(raw) = raw else {
++        return Ok(None);
++    };
++    let header: Header = serde_json::from_slice(&raw).context("Invalid saved metadata")?;
++    Ok(header.valid(user, session, now).then_some(header))
++}
++
++pub async fn snapshot(
++    db: &DatabaseManager,
++    user: String,
++    session: String,
++    now: i64,
++) -> Result<Option<Value>> {
++    let conn = connection(db).await?;
++    conn.interact_blocking(move |conn| -> Result<Option<Value>> {
++        Ok(read_header(conn, &user, &session, now)?.map(|header| {
++            serde_json::json!({
++                "snapshot": header.snapshot, "saved_at": header.saved_at,
++                "expires_at": header.expires_at, "generation": header.generation
++            })
++        }))
++    })
++}
++
++/// Check header, generation and selected row within one SQL read transaction.
++/// The entire vault's item content is never deserialized into the UI.
++pub async fn detail(
++    db: &DatabaseManager,
++    user: String,
++    session: String,
++    now: i64,
++    generation: String,
++    share: String,
++    item: String,
++) -> Result<Value> {
++    let conn = connection(db).await?;
++    conn.interact_blocking(move |conn| -> Result<Value> {
++        let tx = conn.unchecked_transaction()?;
++        let header = read_header(&tx, &user, &session, now)?.ok_or(CacheUnavailable)?;
++        ensure!(header.generation == generation, CacheUnavailable);
++        let raw: Vec<u8> = tx.query_row("SELECT payload FROM protonx_cache_items WHERE share_id=?1 AND item_id=?2 AND length(payload)<=?3",
++            params![share, item, MAX_ITEM_BYTES as i64], |row| row.get(0)).optional()?.ok_or(CacheUnavailable)?;
++        let record: NativeOfflineItem = serde_json::from_slice(&raw).context("Invalid saved item")?;
++        ensure!(record.share_id.value() == share && record.id.value() == item, CacheUnavailable);
++        let opened = record.open()?;
++        let files_unavailable = opened.flags.contains(&pass::domain::ItemFlag::ItemHasFiles);
++        Ok(serde_json::json!({"item": opened, "attachments": [], "revision": record.revision,
++            "offline_attachments_unavailable": files_unavailable}))
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pass::domain::{
++        ItemContent, ItemData, ItemFlag, ItemId, ItemState, LocalKey, LoginItem, ShareId, VaultId,
++        crypto,
++    };
++    const NOW: i64 = 1_800_000_000;
++    fn plan(kind: PlanType) -> pass::PassPlan {
++        pass::PassPlan {
++            plan_type: kind,
++            internal_name: "synthetic".into(),
++            display_name: "Synthetic".into(),
++            manage_subscription: false,
++            subscription_end: None,
++            subscription_renewal: true,
++            subscription_coupon: None,
++            subscription_offer: None,
++            hide_upgrade: false,
++            trial_end: None,
++            vault_limit: None,
++            alias_limit: None,
++            totp_limit: None,
++            manage_alias: true,
++            storage_allowed: true,
++            storage_max_file_size: 0,
++            storage_used: 0,
++            storage_quota: 0,
++            cli_allowed: Some(false),
++        }
++    }
++    fn header() -> Header {
++        Header {
++            schema: 1,
++            user_id: "synthetic-user".into(),
++            session_id: "synthetic-session".into(),
++            plan: PlanType::Plus,
++            saved_at: NOW,
++            expires_at: NOW + CACHE_TTL,
++            generation: uuid::Uuid::new_v4().to_string(),
++            snapshot: serde_json::json!({
++                "vaults": [{"name":"Synthetic", "vault_id":"vault", "share_id":"share"}],
++                "items": [{"id":"item", "share_id":"share", "title":"Synthetic login", "item_type":"login"}],
++                "trashed_items": [], "capabilities":{"totp_limit":null,"custom_fields_allowed":true}}),
++        }
++    }
++    fn record() -> NativeOfflineItem {
++        let content = ItemData::new(
++            "Synthetic login".into(),
++            "A fictional private note".into(),
++            "uuid".into(),
++            ItemContent::Login(LoginItem {
++                email: "alex@example.com".into(),
++                username: "alex".into(),
++                password: "SYNTHETIC-ONLY-42!".into(),
++                urls: vec!["https://example.com".into()],
++                totp_uri: String::new(),
++                passkeys: vec![],
++                autofill_urls: vec![],
++            }),
++            vec![],
++        )
++        .unwrap();
++        let key = crypto::generate_encryption_key();
++        let encrypted = crypto::encrypt(
++            &content.serialize().unwrap(),
++            &key,
++            crypto::EncryptionTag::ItemContent,
++        )
++        .unwrap();
++        use base64::Engine;
++        NativeOfflineItem {
++            id: ItemId::new("item".into()),
++            share_id: ShareId::new("share".into()),
++            vault_id: VaultId::new("vault".into()),
++            revision: 7,
++            key_rotation: 2,
++            encrypted_content: base64::engine::general_purpose::STANDARD.encode(encrypted),
++            item_key: key,
++            state: ItemState::Active,
++            flags: vec![ItemFlag::ItemHasFiles],
++            create_time: "2026-10-06T12:00:00".parse().unwrap(),
++            modify_time: "2026-10-06T12:00:00".parse().unwrap(),
++            folder_id: None,
++            alias_email: None,
++        }
++    }
++    async fn db_at(path: &std::path::Path, key: &[u8]) -> DatabaseManager {
++        DatabaseManager::new(path.to_owned(), LocalKey::new(key.to_vec()))
++            .await
++            .unwrap()
++    }
++    async fn read(db: &DatabaseManager, time: i64) -> Option<Value> {
++        snapshot(
++            db,
++            "synthetic-user".into(),
++            "synthetic-session".into(),
++            time,
++        )
++        .await
++        .unwrap()
++    }
++    async fn selected(db: &DatabaseManager, h: &Header) -> Result<Value> {
++        detail(
++            db,
++            h.user_id.clone(),
++            h.session_id.clone(),
++            NOW,
++            h.generation.clone(),
++            "share".into(),
++            "item".into(),
++        )
++        .await
++    }
++
++    #[test]
++    fn paid_lease_honours_plan_trial_subscription_and_unknown_managed_policy() {
++        assert_eq!(expiry(&plan(PlanType::Plus), NOW), Some(NOW + CACHE_TTL));
++        for kind in [PlanType::Free, PlanType::Business] {
++            assert_eq!(expiry(&plan(kind), NOW), None);
++        }
++        let mut p = plan(PlanType::Plus);
++        p.trial_end = Some((NOW + 600) as u64);
++        p.subscription_end = Some((NOW + 300) as u64);
++        assert_eq!(expiry(&p, NOW), Some(NOW + 300));
++        p.trial_end = Some(NOW as u64);
++        assert_eq!(expiry(&p, NOW), None);
++        assert_eq!(expiry(&plan(PlanType::Plus), i64::MAX), None);
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn sqlcipher_reopen_reads_one_encrypted_revision_without_plaintext_files() {
++        let root = tempfile::tempdir().unwrap();
++        let key = crypto::generate_encryption_key();
++        let db = db_at(root.path(), &key).await;
++        let h = header();
++        let saved = record();
++        let json = serde_json::to_vec(&saved).unwrap();
++        assert!(!json.windows(18).any(|s| s == b"SYNTHETIC-ONLY-42!"));
++        replace(&db, h.clone(), vec![saved]).await.unwrap();
++        drop(db);
++        for file in std::fs::read_dir(root.path()).unwrap() {
++            let data = std::fs::read(file.unwrap().path()).unwrap();
++            assert!(!data.starts_with(b"SQLite format 3"));
++            for plaintext in [
++                b"Synthetic login".as_slice(),
++                b"SYNTHETIC-ONLY-42!",
++                b"A fictional private note",
++            ] {
++                assert!(!data.windows(plaintext.len()).any(|s| s == plaintext));
++            }
++        }
++        let restarted = db_at(root.path(), &key).await;
++        let snapshot = read(&restarted, NOW).await.unwrap();
++        assert_eq!(snapshot["generation"], h.generation);
++        assert!(!snapshot.to_string().contains("SYNTHETIC-ONLY"));
++        let detail = selected(&restarted, &h).await.unwrap();
++        assert_eq!(detail["revision"], 7);
++        assert_eq!(
++            detail["item"]["content"]["content"]["Login"]["password"],
++            "SYNTHETIC-ONLY-42!"
++        );
++        assert_eq!(detail["offline_attachments_unavailable"], true);
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn cache_denies_other_account_session_expiry_clock_rollback_and_unknown_schema() {
++        let root = tempfile::tempdir().unwrap();
++        let db = db_at(root.path(), &crypto::generate_encryption_key()).await;
++        let h = header();
++        replace(&db, h.clone(), vec![record()]).await.unwrap();
++        for (user, session, time) in [
++            ("other", "synthetic-session", NOW),
++            ("synthetic-user", "other", NOW),
++            ("synthetic-user", "synthetic-session", NOW - 1),
++            ("synthetic-user", "synthetic-session", NOW + CACHE_TTL),
++        ] {
++            assert!(
++                snapshot(&db, user.into(), session.into(), time)
++                    .await
++                    .unwrap()
++                    .is_none()
++            );
++            assert!(
++                detail(
++                    &db,
++                    user.into(),
++                    session.into(),
++                    time,
++                    h.generation.clone(),
++                    "share".into(),
++                    "item".into()
++                )
++                .await
++                .is_err()
++            );
++        }
++        let mut changed = h.clone();
++        changed.schema = 99;
++        assert!(replace(&db, changed.clone(), vec![record()]).await.is_err());
++        let payload = serde_json::to_vec(&changed).unwrap();
++        connection(&db)
++            .await
++            .unwrap()
++            .interact_blocking(move |conn| {
++                conn.execute(
++                    "UPDATE protonx_cache_header SET payload=?1",
++                    params![payload],
++                )
++            })
++            .unwrap();
++        assert!(read(&db, NOW).await.is_none());
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn partial_replacement_rolls_back_and_uncertain_write_invalidation_removes_generation() {
++        let root = tempfile::tempdir().unwrap();
++        let db = db_at(root.path(), &crypto::generate_encryption_key()).await;
++        let h = header();
++        replace(&db, h.clone(), vec![record()]).await.unwrap();
++        assert!(
++            replace(&db, header(), vec![record(), record()])
++                .await
++                .is_err()
++        );
++        assert_eq!(read(&db, NOW).await.unwrap()["generation"], h.generation);
++        assert!(selected(&db, &h).await.is_ok());
++        clear(&db).await.unwrap();
++        assert!(read(&db, NOW).await.is_none());
++        assert!(selected(&db, &h).await.is_err());
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn stale_generation_wrong_item_key_and_corrupt_record_are_refused() {
++        let root = tempfile::tempdir().unwrap();
++        let db = db_at(root.path(), &crypto::generate_encryption_key()).await;
++        let h = header();
++        replace(&db, h.clone(), vec![record()]).await.unwrap();
++        let newer = header();
++        replace(&db, newer.clone(), vec![record()]).await.unwrap();
++        assert!(selected(&db, &h).await.is_err());
++        let mut wrong_key = record();
++        wrong_key.item_key = crypto::generate_encryption_key();
++        replace(&db, newer.clone(), vec![wrong_key]).await.unwrap();
++        assert!(selected(&db, &newer).await.is_err());
++        connection(&db)
++            .await
++            .unwrap()
++            .interact_blocking(|conn| {
++                conn.execute("UPDATE protonx_cache_items SET payload=x'00010203'", [])
++            })
++            .unwrap();
++        assert!(selected(&db, &newer).await.is_err());
++        clear(&db).await.unwrap();
++        assert!(read(&db, NOW).await.is_none());
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn encrypted_session_restore_binds_local_only_cache_and_requires_pass_scope() {
++        use muon::{
++            auth::{Auth, Tokens},
++            env::Environment,
++        };
++        use pass::auth::{PassSessionStore, TokioExecutor};
++        use std::sync::Arc;
++        let root = tempfile::tempdir().unwrap();
++        let provider = Arc::new(crate::features::FsLocalKeyProvider::new(
++            root.path().to_owned(),
++        ));
++        let storage = Arc::new(crate::storage::FileSystemSessionStorage::new(
++            root.path().join("session.json"),
++        ));
++        let store = PassSessionStore::new(
++            Environment::new_prod(),
++            storage.clone(),
++            provider.clone(),
++            Arc::new(TokioExecutor),
++        );
++        *store.auth.lock() = Some(Auth::internal(
++            "synthetic-user",
++            "synthetic-uid",
++            Tokens::access(
++                "SYNTHETIC-ACCESS-TOKEN",
++                "SYNTHETIC-REFRESH-TOKEN",
++                vec!["pass".to_string()],
++            ),
++        ));
++        store.serialize().await.unwrap();
++        drop(store);
++        let raw = std::fs::read(root.path().join("session.json")).unwrap();
++        assert!(
++            !raw.windows(b"SYNTHETIC-ACCESS-TOKEN".len())
++                .any(|s| s == b"SYNTHETIC-ACCESS-TOKEN")
++        );
++        let restored =
++            PassSessionStore::get_from_local(storage, provider.clone(), Arc::new(TokioExecutor))
++                .await
++                .map_err(|_| anyhow::anyhow!("Synthetic session restore failed"))
++                .unwrap()
++                .unwrap();
++        let store = Arc::new(parking_lot::RwLock::new(restored));
++        let (user, session) = session_binding(&store).unwrap();
++        let features = crate::features::CliClientFeatures::new_with_key_provider(
++            root.path().to_owned(),
++            provider,
++        )
++        .await
++        .unwrap();
++        let mut h = header();
++        h.user_id = user.clone();
++        h.session_id = session.clone();
++        replace(&features.database_manager, h.clone(), vec![record()])
++            .await
++            .unwrap();
++        assert!(
++            snapshot(
++                &features.database_manager,
++                user.clone(),
++                session.clone(),
++                NOW
++            )
++            .await
++            .unwrap()
++            .is_some()
++        );
++        assert!(selected(&features.database_manager, &h).await.is_ok());
++        // No transport or SDK network client is constructed in this test.
++        *store.read().auth.lock() = Some(Auth::internal(
++            user,
++            "synthetic-uid",
++            Tokens::access("SYNTHETIC", "SYNTHETIC", vec!["mail".to_string()]),
++        ));
++        assert!(session_binding(&store).is_err());
++        *store.read().auth.lock() = None;
++        assert!(session_binding(&store).is_err());
++    }
++
++    struct MissingKey;
++    #[async_trait::async_trait]
++    impl pass::domain::LocalKeyProvider for MissingKey {
++        async fn get_key(&self) -> Result<LocalKey> {
++            anyhow::bail!("Synthetic missing key")
++        }
++        async fn remove_key(&self) -> Result<()> {
++            anyhow::bail!("Synthetic key must not be removed")
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn missing_local_key_refuses_cache_without_resetting_database() {
++        let root = tempfile::tempdir().unwrap();
++        let key = crypto::generate_encryption_key();
++        let db = db_at(root.path(), &key).await;
++        let h = header();
++        replace(&db, h.clone(), vec![record()]).await.unwrap();
++        drop(db);
++        let path = root.path().join(pass_db::DATABASE_NAME);
++        let original = std::fs::read(&path).unwrap();
++        assert!(
++            crate::features::CliClientFeatures::new_with_key_provider(
++                root.path().to_owned(),
++                std::sync::Arc::new(MissingKey)
++            )
++            .await
++            .is_err()
++        );
++        assert_eq!(std::fs::read(&path).unwrap(), original);
++        assert!(selected(&db_at(root.path(), &key).await, &h).await.is_ok());
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn wrong_database_key_and_truncation_never_reset_the_existing_database() {
++        let root = tempfile::tempdir().unwrap();
++        let key = crypto::generate_encryption_key();
++        let db = db_at(root.path(), &key).await;
++        replace(&db, header(), vec![record()]).await.unwrap();
++        drop(db);
++        let path = root.path().join(pass_db::DATABASE_NAME);
++        let original = std::fs::read(&path).unwrap();
++        let wrong = DatabaseManager::new(
++            root.path().to_owned(),
++            LocalKey::new(crypto::generate_encryption_key()),
++        )
++        .await;
++        assert!(wrong.is_err());
++        assert_eq!(std::fs::read(&path).unwrap(), original);
++        std::fs::write(&path, &original[..40]).unwrap();
++        assert!(
++            DatabaseManager::new(root.path().to_owned(), LocalKey::new(key))
++                .await
++                .is_err()
++        );
++        assert_eq!(std::fs::read(path).unwrap(), original[..40]);
++    }
++}
+diff --git a/pass-cli/src/native_ui.rs b/pass-cli/src/native_ui.rs
+new file mode 100644
+index 0000000..8437aff
+--- /dev/null
++++ b/pass-cli/src/native_ui.rs
+@@ -0,0 +1,569 @@
++// Copyright (c) 2026 ProtonX contributors. GPL-3.0-or-later.
++// Native presentation/transport only: all cryptography and writes use Proton's SDK.
++use crate::helpers::{CliPassClient, PassClientExt};
++use anyhow::{Result, anyhow, ensure};
++use pass::PlanType;
++use pass::domain::{
++    Item, ItemContent, ItemData, ItemExtraField, ItemExtraFieldContent, ItemId, ItemState,
++    LoginItem, NoteItem, PermissionFlag, ShareId,
++};
++use serde::{Deserialize, Serialize};
++use std::{collections::HashSet, io::Read};
++
++#[derive(Serialize)]
++struct NativeVault {
++    name: String,
++    vault_id: String,
++    share_id: String,
++    can_create: bool,
++    can_update: bool,
++    can_trash: bool,
++}
++
++/// Only a transport interruption may retain a previously valid saved generation.
++fn may_retain_cache(error: &anyhow::Error) -> bool {
++    error.chain().find_map(|source| source.downcast_ref::<muon::Error>()).is_some_and(|error|
++        matches!(error.kind(), muon::ErrorKind::Resolve | muon::ErrorKind::Dial |
++            muon::ErrorKind::Connect | muon::ErrorKind::Send))
++}
++
++pub async fn snapshot(client: CliPassClient, binding: (String, String)) -> Result<()> {
++    let features = client.get_cli_client_features()?;
++    let result = snapshot_inner(client, binding).await;
++    if let Err(error) = &result {
++        if !may_retain_cache(error) {
++            // The operation already failed. Preserve its authentication/session
++            // diagnostic even if cleanup also fails (e.g. SDK deleted the profile).
++            // Never reset credentials or convert this error into cached success.
++            let _ = crate::native_cache::clear(&features.database_manager).await;
++        }
++    }
++    result
++}
++
++async fn snapshot_inner(client: CliPassClient, binding: (String, String)) -> Result<()> {
++    ensure!(
++        !crate::protonx::policy().requires_cli_eligibility,
++        "Native transport required"
++    );
++    let plan = client.get_user_access().await?.plan;
++    let features = client.get_cli_client_features()?;
++    let now = jiff::Timestamp::now().as_second();
++    let cache_expiry = crate::native_cache::expiry(&plan, now);
++    if cache_expiry.is_none() { crate::native_cache::clear(&features.database_manager).await?; }
++    let mut saved_records = vec![];
++    let mut vaults = vec![];
++    let mut active = vec![];
++    let mut trashed = vec![];
++    for vault in client.list_vaults().await? {
++        let share = client.get_share(&vault.share_id).await?;
++        let admin = share.has_permission(PermissionFlag::Admin);
++        let entries = if cache_expiry.is_some() {
++            client.native_snapshot_items(&vault.share_id).await?.into_iter().map(|(item, record)| {
++                saved_records.push(record); item
++            }).collect()
++        } else { client.list_items(&vault.share_id).await? };
++        for item in entries {
++            let summary = crate::commands::item::list::ItemSummary::from(&item);
++            match item.state {
++                ItemState::Active => active.push(summary),
++                ItemState::Trashed => trashed.push(summary),
++            }
++        }
++        vaults.push(NativeVault {
++            name: vault.content.name,
++            vault_id: vault.id.to_string(),
++            share_id: vault.share_id.to_string(),
++            can_create: admin || share.has_permission(PermissionFlag::Create),
++            can_update: admin || share.has_permission(PermissionFlag::Update),
++            can_trash: admin
++                || (share.has_permission(PermissionFlag::Trash)
++                    && share.has_permission(PermissionFlag::Delete)),
++        });
++    }
++    let mut result = serde_json::json!({"vaults":vaults,"items":active,"trashed_items":trashed,
++        "capabilities":{"totp_limit":plan.totp_limit,"custom_fields_allowed":plan.plan_type != PlanType::Free}});
++    let mut cache_status = "planUnavailable";
++    if let Some(expires_at) = cache_expiry {
++        let (user_id, session_id) = binding;
++        let header = crate::native_cache::Header { schema: 1, user_id, session_id, plan: plan.plan_type,
++            saved_at: now, expires_at, generation: uuid::Uuid::new_v4().to_string(), snapshot: result.clone() };
++        cache_status = if crate::native_cache::replace(&features.database_manager, header, saved_records).await.is_ok() {
++            "ready"
++        } else { "unavailable" };
++    }
++    result["cache_status"] = serde_json::json!(cache_status);
++    println!("{}", result);
++    Ok(())
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct FieldEdit {
++    source_index: Option<usize>,
++    expected_name: Option<String>,
++    expected_hidden: Option<bool>,
++    name: String,
++    value: String,
++    concealed: bool,
++    #[serde(default)]
++    remove: bool,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Draft {
++    kind: String,
++    title: String,
++    note: String,
++    username: Option<String>,
++    email: Option<String>,
++    password: Option<String>,
++    urls: Option<Vec<String>>,
++    totp_uri: Option<String>,
++    #[serde(default)]
++    custom_fields: Vec<FieldEdit>,
++    expected_revision: Option<u64>,
++}
++
++fn read_draft() -> Result<Draft> {
++    let mut input = zeroize::Zeroizing::new(String::new());
++    std::io::stdin().take(262145).read_to_string(&mut input)?;
++    ensure!(
++        input.len() <= 262144,
++        "Native item input exceeds size limit"
++    );
++    let draft: Draft = serde_json::from_str(&input)?;
++    ensure!(!draft.title.trim().is_empty(), "Item title is required");
++    ensure!(
++        matches!(draft.kind.as_str(), "login" | "note"),
++        "Unsupported native item kind"
++    );
++    if let Some(uri) = &draft.totp_uri {
++        ensure!(draft.kind == "login", "Only logins can have TOTP");
++        if !uri.is_empty() {
++            ensure!(
++                uri.starts_with("otpauth://totp/"),
++                "A TOTP setup URI is required"
++            );
++            proton_pass_common::totp::TOTP::from_uri(uri)
++                .map_err(|_| anyhow!("Invalid TOTP setup URI"))?;
++        }
++    }
++    Ok(draft)
++}
++
++fn apply_draft(content: &mut ItemData, draft: &Draft) -> Result<()> {
++    ensure!(
++        matches!(
++            (&content.content, draft.kind.as_str()),
++            (ItemContent::Login(_), "login") | (ItemContent::Note(_), "note")
++        ),
++        "Item kind changed"
++    );
++    content.title = draft.title.clone();
++    content.note = draft.note.clone();
++    if let ItemContent::Login(login) = &mut content.content {
++        if let Some(value) = &draft.username {
++            login.username = value.clone();
++        }
++        if let Some(value) = &draft.email {
++            login.email = value.clone();
++        }
++        if let Some(value) = &draft.password {
++            login.password = value.clone();
++        }
++        if let Some(value) = &draft.totp_uri {
++            login.totp_uri = value.clone();
++        }
++        if let Some(urls) = &draft.urls {
++            // Keep matching modes for unchanged modern entries. New addresses use
++            // the legacy/default URL list; passkeys and other content stay intact.
++            login
++                .autofill_urls
++                .retain(|entry| urls.contains(&entry.url));
++            login.urls = urls
++                .iter()
++                .filter(|url| !login.autofill_urls.iter().any(|entry| &entry.url == *url))
++                .cloned()
++                .collect();
++        }
++    }
++    let original_field_count = content.extra_fields.len();
++    let mut seen = HashSet::new();
++    let mut removed = vec![];
++    for field in &draft.custom_fields {
++        ensure!(
++            !field.name.trim().is_empty(),
++            "Custom field name is required"
++        );
++        let value = if field.concealed {
++            ItemExtraFieldContent::Hidden(field.value.clone())
++        } else {
++            ItemExtraFieldContent::Text(field.value.clone())
++        };
++        if let Some(index) = field.source_index {
++            ensure!(
++                index < original_field_count,
++                "Custom field changed; refresh before editing"
++            );
++            ensure!(seen.insert(index), "Duplicate custom field edit");
++            let original = content
++                .extra_fields
++                .get_mut(index)
++                .ok_or_else(|| anyhow!("Custom field changed; refresh before editing"))?;
++            let hidden = match original.content {
++                ItemExtraFieldContent::Hidden(_) => true,
++                ItemExtraFieldContent::Text(_) => false,
++                _ => return Err(anyhow!("This custom field type is read-only")),
++            };
++            ensure!(
++                field.expected_name.as_deref() == Some(original.name.as_str())
++                    && field.expected_hidden == Some(hidden),
++                "Custom field changed; refresh before editing"
++            );
++            if field.remove {
++                removed.push(index);
++            } else {
++                original.name = field.name.clone();
++                original.content = value;
++            }
++        } else {
++            ensure!(!field.remove, "Cannot remove an unsaved field");
++            content.extra_fields.push(ItemExtraField {
++                name: field.name.clone(),
++                content: value,
++            });
++        }
++    }
++    removed.sort_unstable();
++    for index in removed.into_iter().rev() {
++        content.extra_fields.remove(index);
++    }
++    Ok(())
++}
++
++fn totp_allowed(limit: Option<u16>, active: &[Item], existing: Option<&Item>) -> bool {
++    let Some(limit) = limit else {
++        return true;
++    };
++    let mut configured: Vec<&Item> = active.iter().filter(|item| item.state == ItemState::Active &&
++        matches!(&item.content.content, ItemContent::Login(login) if !login.totp_uri.is_empty())).collect();
++    configured.sort_by_key(|item| item.create_time);
++    if let Some(item) = existing {
++        if matches!(&item.content.content, ItemContent::Login(login) if !login.totp_uri.is_empty())
++        {
++            return configured
++                .iter()
++                .take(limit as usize)
++                .any(|candidate| candidate.id == item.id && candidate.share_id == item.share_id);
++        }
++    }
++    configured.len() < limit as usize
++}
++
++async fn guard_features(
++    client: &CliPassClient,
++    draft: &Draft,
++    existing: Option<&Item>,
++) -> Result<()> {
++    let plan = client.get_user_access().await?.plan;
++    ensure!(
++        draft.custom_fields.is_empty() || plan.plan_type != PlanType::Free,
++        "Custom fields are unavailable for this plan"
++    );
++    if draft.totp_uri.as_ref().is_some_and(|uri| !uri.is_empty()) && plan.totp_limit.is_some() {
++        let mut active = vec![];
++        for vault in client.list_vaults().await? {
++            active.extend(client.list_items(&vault.share_id).await?);
++        }
++        ensure!(
++            totp_allowed(plan.totp_limit, &active, existing),
++            "TOTP setup limit reached"
++        );
++    }
++    Ok(())
++}
++
++pub async fn alias_options(client: CliPassClient, share_id: String) -> Result<()> {
++    ensure!(!crate::protonx::policy().requires_cli_eligibility, "Native transport required");
++    println!("{}", client.native_alias_options(&ShareId::new(share_id)).await?);
++    Ok(())
++}
++pub async fn alias_create(client: CliPassClient, share_id: String) -> Result<()> {
++    ensure!(!crate::protonx::policy().requires_cli_eligibility, "Native transport required");
++    let mut input = zeroize::Zeroizing::new(String::new());
++    std::io::stdin().take(32769).read_to_string(&mut input)?;
++    ensure!(input.len() <= 32768, "Alias input exceeds bounds");
++    let draft: pass::NativeAliasDraft = serde_json::from_str(&input)?;
++    let result = client.create_native_alias(&ShareId::new(share_id), draft).await?;
++    println!("{}", serde_json::json!({"item_id":result.item_id,"alias":result.alias}));
++    Ok(())
++}
++
++pub async fn create(client: CliPassClient, share_id: String) -> Result<()> {
++    ensure!(
++        !crate::protonx::policy().requires_cli_eligibility,
++        "Native transport required"
++    );
++    let draft = read_draft()?;
++    guard_features(&client, &draft, None).await?;
++    let content = if draft.kind == "note" {
++        ItemContent::Note(NoteItem)
++    } else {
++        ItemContent::Login(LoginItem {
++            email: String::new(),
++            username: String::new(),
++            password: String::new(),
++            urls: vec![],
++            totp_uri: String::new(),
++            passkeys: vec![],
++            autofill_urls: vec![],
++        })
++    };
++    let mut item = ItemData::new(
++        draft.title.clone(),
++        String::new(),
++        ItemData::generate_uuid(),
++        content,
++        vec![],
++    )?;
++    ensure!(
++        draft
++            .custom_fields
++            .iter()
++            .all(|field| field.source_index.is_none()),
++        "New items cannot refer to existing fields"
++    );
++    apply_draft(&mut item, &draft)?;
++    let id = client
++        .create_native_item(&ShareId::new(share_id), item)
++        .await?;
++    println!("{}", serde_json::json!({"item_id": id}));
++    Ok(())
++}
++
++pub async fn edit(client: CliPassClient, share_id: String, item_id: String) -> Result<()> {
++    ensure!(
++        !crate::protonx::policy().requires_cli_eligibility,
++        "Native transport required"
++    );
++    let draft = read_draft()?;
++    let share_id = ShareId::new(share_id);
++    let item_id = ItemId::new(item_id);
++    let details = client.view_item(&share_id, &item_id).await?;
++    let expected = draft
++        .expected_revision
++        .ok_or_else(|| anyhow!("Item revision is required"))?;
++    if expected != details.revision {
++        return Err(pass::NativeRevisionConflict.into());
++    }
++    ensure!(
++        details.item.state == ItemState::Active,
++        "Restore the item before editing"
++    );
++    guard_features(&client, &draft, Some(&details.item)).await?;
++    let mut content = details.item.content;
++    apply_draft(&mut content, &draft)?;
++    client
++        .update_native_item(&share_id, &item_id, content, expected)
++        .await?;
++    println!("{}", serde_json::json!({"updated": true}));
++    Ok(())
++}
++
++pub async fn totp(client: CliPassClient, share_id: String, item_id: String) -> Result<()> {
++    ensure!(
++        !crate::protonx::policy().requires_cli_eligibility,
++        "Native transport required"
++    );
++    let details = client
++        .view_item(&ShareId::new(share_id), &ItemId::new(item_id))
++        .await?;
++    ensure!(
++        details.item.state == ItemState::Active,
++        "Restore the item before using TOTP"
++    );
++    let login = match &details.item.content.content {
++        ItemContent::Login(login) if !login.totp_uri.is_empty() => login,
++        _ => return Err(anyhow!("This item has no login TOTP setup")),
++    };
++    let plan = client.get_user_access().await?.plan;
++    if plan.totp_limit.is_some() {
++        let mut items = vec![];
++        for vault in client.list_vaults().await? {
++            items.extend(client.list_items(&vault.share_id).await?);
++        }
++        ensure!(
++            totp_allowed(plan.totp_limit, &items, Some(&details.item)),
++            "TOTP access limit reached"
++        );
++    }
++    println!(
++        "{}",
++        crate::commands::item::totp::generate_totp_token(&login.totp_uri)?
++    );
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn only_connection_errors_retain_saved_cache_even_with_context() {
++        for error in [muon::ErrorKind::resolve("synthetic"), muon::ErrorKind::dial("synthetic"),
++            muon::ErrorKind::connect("synthetic"), muon::ErrorKind::send("synthetic")] {
++            assert!(may_retain_cache(&anyhow::Error::from(error).context("wrapper")));
++        }
++        for error in [muon::ErrorKind::tls("synthetic"), muon::ErrorKind::auth("synthetic"),
++            muon::Error::other("synthetic")] { assert!(!may_retain_cache(&error.into())); }
++        assert!(!may_retain_cache(&anyhow!("Unknown schema or plan")));
++    }
++
++    fn content() -> ItemData {
++        let mut item = ItemData::new(
++            "Synthetic".into(),
++            "note".into(),
++            "synthetic".into(),
++            ItemContent::Login(LoginItem {
++                email: "alex@example.com".into(),
++                username: "alex".into(),
++                password: "SYNTHETIC".into(),
++                urls: vec!["https://example.com".into()],
++                totp_uri: "otpauth://totp/Synthetic?secret=JBSWY3DPEHPK3PXP".into(),
++                passkeys: vec![],
++                autofill_urls: vec![],
++            }),
++            vec![],
++        )
++        .unwrap();
++        item.extra_fields = vec![
++            ItemExtraField {
++                name: "Timestamp".into(),
++                content: ItemExtraFieldContent::Timestamp(123),
++            },
++            ItemExtraField {
++                name: "Recovery".into(),
++                content: ItemExtraFieldContent::Hidden("OLD-SYNTHETIC".into()),
++            },
++        ];
++        item
++    }
++    #[test]
++    fn native_edit_preserves_unedited_content_and_custom_types() {
++        let mut item = content();
++        let draft: Draft = serde_json::from_str(r#"{"kind":"login","title":"Renamed","note":"new","custom_fields":[{"source_index":1,"expected_name":"Recovery","expected_hidden":true,"name":"Recovery","value":"NEW-SYNTHETIC","concealed":true}]}"#).unwrap();
++        apply_draft(&mut item, &draft).unwrap();
++        assert_eq!(item.title, "Renamed");
++        assert_eq!(
++            item.extra_fields[0].content,
++            ItemExtraFieldContent::Timestamp(123)
++        );
++        assert_eq!(
++            item.extra_fields[1].content,
++            ItemExtraFieldContent::Hidden("NEW-SYNTHETIC".into())
++        );
++        if let ItemContent::Login(login) = item.content {
++            assert_eq!(login.password, "SYNTHETIC");
++            assert_eq!(login.urls, ["https://example.com"]);
++            assert!(!login.totp_uri.is_empty());
++        } else {
++            panic!();
++        }
++    }
++    #[test]
++    fn native_edit_rejects_stale_or_readonly_custom_fields() {
++        for index in [0, 1, 5] {
++            let draft: Draft = serde_json::from_value(serde_json::json!({"kind":"login","title":"Test","note":"","custom_fields":[{"source_index":index,"expected_name":"Wrong","expected_hidden":true,"name":"New","value":"Synthetic","concealed":false}]})).unwrap();
++            assert!(apply_draft(&mut content(), &draft).is_err());
++        }
++    }
++    #[test]
++    fn native_edit_preserves_modern_url_matching_modes() {
++        let mut item = content();
++        if let ItemContent::Login(login) = &mut item.content {
++            login.autofill_urls.push(pass::domain::AutofillUrl {
++                url: "https://example.org".into(),
++                mode: pass::domain::AutofillUrlMode::Never,
++            });
++        }
++        let draft:Draft=serde_json::from_str(r#"{"kind":"login","title":"Test","note":"","urls":["https://example.org","https://new.example.com"]}"#).unwrap();
++        apply_draft(&mut item, &draft).unwrap();
++        if let ItemContent::Login(login) = item.content {
++            assert_eq!(
++                login.autofill_urls[0].mode,
++                pass::domain::AutofillUrlMode::Never
++            );
++            assert_eq!(login.urls, ["https://new.example.com"]);
++        }
++    }
++    fn synthetic_item(id: &str, created: &str, state: ItemState) -> Item {
++        Item {
++            id: ItemId::new(id.to_string()),
++            share_id: ShareId::new("synthetic-share".into()),
++            vault_id: pass::domain::VaultId::new("synthetic-vault".into()),
++            content: content(),
++            state,
++            flags: vec![],
++            create_time: created.parse().unwrap(),
++            modify_time: created.parse().unwrap(),
++            folder_id: None,
++            alias_email: None,
++        }
++    }
++    #[test]
++    fn native_totp_limits_exclude_trash_and_rank_existing_setup() {
++        let early = synthetic_item("early", "2026-01-01T00:00:00", ItemState::Active);
++        let later = synthetic_item("later", "2026-02-01T00:00:00", ItemState::Active);
++        let trash = synthetic_item("trashed", "2025-01-01T00:00:00", ItemState::Trashed);
++        let items = [later.clone(), trash, early.clone()];
++        assert!(!totp_allowed(Some(0), &items, None));
++        assert!(!totp_allowed(Some(1), &items, None));
++        assert!(totp_allowed(Some(1), &items, Some(&early)));
++        assert!(!totp_allowed(Some(1), &items, Some(&later)));
++        assert!(totp_allowed(Some(3), &items, None));
++        assert!(totp_allowed(None, &items, None));
++    }
++    #[test]
++    fn native_snapshot_summary_excludes_all_secret_content() {
++        let item = synthetic_item("synthetic", "2026-01-01T00:00:00", ItemState::Active);
++        let value =
++            serde_json::to_value(crate::commands::item::list::ItemSummary::from(&item)).unwrap();
++        let json = value.to_string();
++        assert!(value.get("has_totp").unwrap().as_bool().unwrap());
++        for secret in [
++            "SYNTHETIC",
++            "alex@example.com",
++            "OLD-SYNTHETIC",
++            "otpauth:",
++            "extra_fields",
++            "password",
++            "note",
++        ] {
++            assert!(!json.contains(secret));
++        }
++    }
++    #[test]
++    fn native_edit_cannot_target_a_newly_appended_field() {
++        let draft: Draft = serde_json::from_str(r#"{"kind":"login","title":"Test","note":"","custom_fields":[{"name":"New","value":"Synthetic","concealed":false},{"source_index":2,"expected_name":"New","expected_hidden":false,"name":"Changed","value":"Synthetic","concealed":false}]}"#).unwrap();
++        assert!(apply_draft(&mut content(), &draft).is_err());
++    }
++    #[test]
++    fn native_custom_deletion_keeps_other_original_indices_and_new_fields() {
++        let mut item = content();
++        let draft: Draft = serde_json::from_str(r#"{"kind":"login","title":"Test","note":"","custom_fields":[{"source_index":1,"expected_name":"Recovery","expected_hidden":true,"name":"Recovery","value":"","concealed":true,"remove":true},{"name":"Added","value":"Synthetic","concealed":false}]}"#).unwrap();
++        apply_draft(&mut item, &draft).unwrap();
++        assert_eq!(item.extra_fields.len(), 2);
++        assert_eq!(
++            item.extra_fields[0].content,
++            ItemExtraFieldContent::Timestamp(123)
++        );
++        assert_eq!(item.extra_fields[1].name, "Added");
++    }
++}
++
++pub async fn calendar_handoff(client:CliPassClient)->Result<()> {
++ ensure!(!crate::protonx::policy().requires_cli_eligibility,"Native transport required");
++ let handoff=client.native_calendar_handoff().await?;
++ println!("{}",serde_json::to_string(&handoff)?);Ok(())
++}
+diff --git a/pass-cli/src/protonx.rs b/pass-cli/src/protonx.rs
+new file mode 100644
+index 0000000..fedd861
+--- /dev/null
++++ b/pass-cli/src/protonx.rs
+@@ -0,0 +1,55 @@
++// Copyright (c) 2026 ProtonX contributors. GPL-3.0-or-later.
++// The desktop protocol header is pinned to the reviewed WebClients revision.
++// It is an API compatibility identifier; the User-Agent identifies ProtonX.
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct ProductPolicy {
++    pub api_header: &'static str,
++    pub product_name: &'static str,
++    pub product_version: &'static str,
++    pub requires_cli_eligibility: bool,
++}
++
++pub fn policy() -> ProductPolicy {
++    select_policy(cfg!(feature = "protonx-desktop"), std::env::var("PROTONX_NATIVE").as_deref() == Ok("1"))
++}
++
++fn select_policy(desktop_build: bool, native_transport: bool) -> ProductPolicy {
++    if desktop_build && native_transport {
++        ProductPolicy {
++            api_header: "macos-pass@1.42.0",
++            product_name: "ProtonX",
++            product_version: "0.1.0",
++            requires_cli_eligibility: false,
++        }
++    } else {
++        ProductPolicy {
++            api_header: concat!("cli-pass@", env!("CARGO_PKG_VERSION")),
++            product_name: "Pass",
++            product_version: env!("CARGO_PKG_VERSION"),
++            requires_cli_eligibility: true,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cli_identity_always_retains_cli_eligibility() {
++        for (desktop_build, native_transport) in [(false, false), (false, true), (true, false)] {
++            let policy = select_policy(desktop_build, native_transport);
++            assert!(policy.api_header.starts_with("cli-pass@"));
++            assert!(policy.requires_cli_eligibility);
++        }
++    }
++
++    #[test]
++    fn explicit_native_desktop_build_uses_desktop_policy() {
++        let policy = select_policy(true, true);
++        assert_eq!(policy.api_header, "macos-pass@1.42.0");
++        assert_eq!(policy.product_name, "ProtonX");
++        assert!(!policy.requires_cli_eligibility);
++    }
++}
+diff --git a/pass-cli/src/utils.rs b/pass-cli/src/utils.rs
+index 474bb3a..7894760 100644
+--- a/pass-cli/src/utils.rs
++++ b/pass-cli/src/utils.rs
+@@ -28,6 +28,13 @@ const PROTON_PASS_SESSION_DIR_ENV: &str = "PROTON_PASS_SESSION_DIR";
+ const PROTON_PASS_EXPERIMENTAL_FEATURES_ENV: &str = "PROTON_PASS_EXPERIMENTAL_FEATURES";
+ 
+ pub fn ask_for_input(prompt: &str, secure: bool) -> anyhow::Result<String> {
++    // ProtonX uses a private pipe instead of a terminal or credential environment variables.
++    if std::env::var("PROTONX_NATIVE").as_deref() == Ok("1") {
++        let mut stderr = std::io::stderr().lock();
++        writeln!(stderr, "PROTONX:{}", serde_json::json!({"prompt": prompt, "secure": secure}))?;
++        stderr.flush()?;
++        return read_native_reply(&mut std::io::stdin().lock());
++    }
+     if secure {
+         let input = rpassword::prompt_password(prompt).context("Error prompting for password")?;
+         Ok(input.replace("\n", "").trim().to_string())
+@@ -167,3 +174,48 @@ pub fn format_timestamp_with_time(timestamp: Timestamp) -> String {
+         zoned.second()
+     )
+ }
++
++// Kept separate so the native protocol is tested without account/network/Keychain access.
++pub(crate) fn read_native_reply(reader: &mut impl std::io::BufRead) -> anyhow::Result<String> {
++    let mut line = zeroize::Zeroizing::new(String::new());
++    if std::io::BufRead::read_line(&mut std::io::Read::take(reader, 65_537), &mut line)? == 0 {
++        anyhow::bail!("Native authentication cancelled");
++    }
++    if line.len() > 65_536 { anyhow::bail!("Native credential exceeds size limit"); }
++    Ok(serde_json::from_str(&line)?)
++}
++
++#[cfg(test)]
++mod protonx_tests {
++    use super::read_native_reply;
++    use std::io::Cursor;
++    #[test]
++    fn reply_preserves_whitespace_and_newlines() {
++        let value = "  synthetic \n \" secret  ";
++        let json = serde_json::to_string(value).unwrap() + "\n";
++        assert_eq!(read_native_reply(&mut Cursor::new(json)).unwrap(), value);
++    }
++    #[test]
++    fn eof_cancels_instead_of_returning_an_empty_password() {
++        assert!(read_native_reply(&mut Cursor::new("")).is_err());
++    }
++    #[test]
++    fn non_string_reply_is_rejected() {
++        assert!(read_native_reply(&mut Cursor::new("{\"password\":\"synthetic\"}\n")).is_err());
++    }
++    #[test]
++    fn oversized_reply_is_rejected() {
++        let value = serde_json::to_string(&"x".repeat(65_537)).unwrap() + "\n";
++        assert!(read_native_reply(&mut Cursor::new(value)).is_err());
++    }
++}
++
++// Native IPC carries only a fixed failure category and numeric protocol codes.
++// Never pass raw error strings or credential data to this function.
++pub fn report_native_error(failure: &'static str, http_status: Option<u16>, api_code: Option<i64>) {
++    if std::env::var("PROTONX_NATIVE").as_deref() == Ok("1") {
++        let record = serde_json::json!({"failure": failure, "httpStatus": http_status, "apiCode": api_code});
++        eprintln!("PROTONX_ERROR:{record}");
++        let _ = std::io::stderr().flush();
++    }
++}
+diff --git a/pass/Cargo.toml b/pass/Cargo.toml
+index 4138815..0898da4 100644
+--- a/pass/Cargo.toml
++++ b/pass/Cargo.toml
+@@ -4,6 +4,7 @@ version = "2.4.2"
+ edition = "2024"
+ 
+ [features]
++protonx-native = []
+ default = []
+ tokio-runtime = ["dep:tokio", "dep:async-compat", "muon/transport-hyper"]
+ wasm = [
+diff --git a/pass/src/account/mod.rs b/pass/src/account/mod.rs
+index 7e10ac2..4e051cb 100644
+--- a/pass/src/account/mod.rs
++++ b/pass/src/account/mod.rs
+@@ -23,3 +23,6 @@ pub(crate) mod key_salts;
+ pub(crate) mod keys;
+ pub(crate) mod org;
+ pub(crate) mod settings;
++
++#[cfg(feature = "protonx-native")]
++mod native_handoff;
+diff --git a/pass/src/account/native_handoff.rs b/pass/src/account/native_handoff.rs
+new file mode 100644
+index 0000000..cd67fed
+--- /dev/null
++++ b/pass/src/account/native_handoff.rs
+@@ -0,0 +1,52 @@
++// Copyright (c) 2026 ProtonX contributors. SPDX-License-Identifier: GPL-3.0-or-later
++// Native desktop account handoff only; not a CLI, PAT or agent capability.
++use crate::{PassClient, PassClientContext};
++use crate::domain::{LockedUserKey, Passphrase};
++use anyhow::{Result, ensure, anyhow};
++use muon::{POST, env::Environment};
++
++#[derive(serde::Deserialize)]
++struct ForkResponse {
++    #[serde(rename="Code")] code:u32,
++    #[serde(rename="Selector")] selector:String,
++}
++#[derive(serde::Serialize)]
++pub struct NativeCalendarHandoff {
++    pub selector:String,
++    #[serde(rename="accountID")] pub account_id:String,
++    #[serde(rename="keyPassHex")] pub key_pass_hex:String,
++    pub expires:i64,
++}
++fn primary<'a>(keys:&'a [LockedUserKey])->Result<&'a str> {
++    let mut primary=keys.iter().filter(|k|k.primary&&k.active);
++    let key=primary.next().ok_or_else(||anyhow!("Account handoff unavailable"))?;
++    ensure!(primary.next().is_none(),"Account handoff unavailable");Ok(&key.id)
++}
++impl<C:PassClientContext> PassClient<C> {
++    pub async fn native_calendar_handoff(&self)->Result<NativeCalendarHandoff>{
++        ensure!(self.is_user_account()&&matches!(self.client.env(),Environment::Prod(_)),"Account handoff unavailable");
++        let user=self.get_user_info_user().await?;
++        ensure!(!user.id.is_empty()&&user.id.len()<=128,"Account handoff unavailable");
++        let keys=self.load_user_keys().await?;
++        let id=primary(&keys)?;
++        let mut phrases=self.get_key_passphrases().await?.into_map();
++        let phrase:Passphrase=phrases.remove(id).ok_or_else(||anyhow!("Account handoff unavailable"))?;
++        ensure!(!phrase.as_ref().is_empty()&&phrase.as_ref().len()<=4096,"Account handoff unavailable");
++        let request=POST!("/auth/v4/sessions/forks").body_json(serde_json::json!({"ChildClientID":"web-calendar","Independent":0}))?;
++        let res=self.send(request).await?;
++        let response:ForkResponse=assert_response!(res);
++        ensure!(response.code==1000&&!response.selector.is_empty()&&response.selector.len()<=512&&response.selector.bytes().all(|b|b.is_ascii_alphanumeric()||b"_=-".contains(&b)),"Account handoff unavailable");
++        Ok(NativeCalendarHandoff{selector:response.selector,account_id:user.id,
++            key_pass_hex:phrase.as_ref().iter().map(|b|format!("{b:02x}")).collect(),expires:jiff::Timestamp::now().as_second()+120})
++    }
++}
++#[cfg(test)]mod tests {
++ use super::*;
++ fn key(id:&str,primary:bool,active:bool)->LockedUserKey{LockedUserKey{id:id.into(),private_key:String::new(),token:None,signature:None,primary,active}}
++ #[test]fn primary_requires_unique_active_key(){
++  assert!(primary(&[]).is_err());
++  assert!(primary(&[key("old",true,false)]).is_err());
++  assert!(primary(&[key("a",true,true),key("b",true,true)]).is_err());
++  assert_eq!(primary(&[key("old",false,true),key("current",true,true)]).unwrap(),"current");
++ }
++}
+diff --git a/pass/src/auth/callbacks.rs b/pass/src/auth/callbacks.rs
+index 72c33c5..316d156 100644
+--- a/pass/src/auth/callbacks.rs
++++ b/pass/src/auth/callbacks.rs
+@@ -21,6 +21,8 @@ use anyhow::Result;
+ 
+ #[async_trait::async_trait]
+ pub trait AuthEventHandler: Send + Sync {
++    // The existing device-fork flow can target a native desktop product too.
++    fn web_login_child_client_id(&self) -> &str { "cli-pass" }
+     async fn on_web_login_url_generated(&self, url: &str) -> Result<()>;
+     async fn on_poll_progress(&self, attempt: u32, max_attempts: u32) -> Result<()>;
+     async fn on_auth_success(&self, message: &str) -> Result<()>;
+diff --git a/pass/src/auth/interactive_login.rs b/pass/src/auth/interactive_login.rs
+index be73653..e543363 100644
+--- a/pass/src/auth/interactive_login.rs
++++ b/pass/src/auth/interactive_login.rs
+@@ -94,8 +94,25 @@ pub async fn perform_interactive_login<C: PassClientContext>(
+         }
+ 
+         LoginFlow::Failed { reason, .. } => {
+-            let msg = format!("Authentication failed: {reason}");
+-            event_handler.on_error(&msg).await?;
++            if std::env::var("PROTONX_NATIVE").as_deref() == Ok("1") {
++                // Preserve a useful failure stage without returning the raw server
++                // reason, which can contain user identifiers or private details.
++                let failure = std::error::Error::source(&reason)
++                    .and_then(|source| source.downcast_ref::<muon::Error>())
++                    .map(|error| match error.kind() {
++                        muon::ErrorKind::Tls => "tls",
++                        muon::ErrorKind::Resolve | muon::ErrorKind::Dial | muon::ErrorKind::Connect | muon::ErrorKind::Send => "network",
++                        _ => "authentication",
++                    }).unwrap_or("authentication");
++                let error: muon::Error = reason.into();
++                let record = serde_json::json!({"failure": failure, "httpStatus": error.http_code().map(|code| code.as_u16()), "apiCode": error.proton_error_code()});
++                use std::io::Write;
++                eprintln!("PROTONX_ERROR:{record}");
++                let _ = std::io::stderr().flush();
++            } else {
++                let msg = format!("Authentication failed: {reason}");
++                event_handler.on_error(&msg).await?;
++            }
+             bail!("Authentication failed");
+         }
+     };
+diff --git a/pass/src/auth/web_login.rs b/pass/src/auth/web_login.rs
+index 389475a..2510026 100644
+--- a/pass/src/auth/web_login.rs
++++ b/pass/src/auth/web_login.rs
+@@ -28,7 +28,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
+ use base64::Engine;
+ use muon::SessionCredentials;
+ use muon::app::{AppName, AppVersion, SemVer};
+-use muon::auth::{Auth, Tokens};
++use muon::auth::{Auth, Tokens, WithCodeFlow};
+ use muon::common::sdk::Sdk;
+ use muon::env::{Env, Environment};
+ use muon::rt::Sleep;
+@@ -42,7 +42,6 @@ const POLL_INTERVAL_SECONDS: u64 = 10;
+ const MAX_POLL_ATTEMPTS: u32 = 60; // 60 times every 10 seconds -> 10 minutes total
+ const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+ const FAILURE_RETRY_INTERVAL_SECONDS: u64 = 5;
+-const CHILD_CLIENT_ID: &str = "cli-pass";
+ 
+ #[derive(Debug, serde::Deserialize)]
+ struct SessionForkResponse {
+@@ -248,11 +247,12 @@ fn build_web_login_url(
+     env: &Environment,
+     user_code: &str,
+     encryption_key: &[u8],
++    child_client_id: &str,
+ ) -> Result<String> {
+     let account_url = get_account_url_for_env(env)?;
+ 
+     let encoded_key = base64::engine::general_purpose::STANDARD.encode(encryption_key);
+-    let payload = format!("0:{}:{}:{}", user_code, encoded_key, CHILD_CLIENT_ID);
++    let payload = format!("0:{}:{}:{}", user_code, encoded_key, child_client_id);
+ 
+     let encoded_payload = urlencoding::encode(&payload);
+ 
+@@ -271,6 +271,9 @@ pub async fn perform_web_login<C: PassClientContext, T: Sleep>(
+     sdk: &Sdk,
+     time: &T,
+ ) -> Result<WebLoginResult> {
++    if event_handler.web_login_child_client_id() == "macos-pass" {
++        return perform_desktop_web_login(session, store, event_handler, time).await;
++    }
+     let env = {
+         let store_guard = store.read();
+         store_guard.env.clone()
+@@ -284,7 +287,7 @@ pub async fn perform_web_login<C: PassClientContext, T: Sleep>(
+     info!("User Code: {}", fork_response.user_code);
+ 
+     let encryption_key = crate::domain::crypto::generate_encryption_key();
+-    let url = build_web_login_url(&env, &fork_response.user_code, &encryption_key)
++    let url = build_web_login_url(&env, &fork_response.user_code, &encryption_key, event_handler.web_login_child_client_id())
+         .context("Error building web login URL")?;
+ 
+     // Notify event handler of URL generation
+@@ -325,3 +328,80 @@ pub async fn perform_web_login<C: PassClientContext, T: Sleep>(
+         session_payload,
+     })
+ }
++
++// Muon's public fork flow explicitly skips anonymous-session creation. The
++// desktop backend accepts the fork endpoints but rejects that preliminary
++// anonymous session. Keep the original CLI flow and eligibility policy intact.
++async fn perform_desktop_web_login<C: PassClientContext, T: Sleep>(
++    session: &Session<C>,
++    store: Arc<RwLock<PassSessionStore>>,
++    event_handler: Arc<dyn AuthEventHandler>,
++    time: &T,
++) -> Result<WebLoginResult> {
++    let env = { store.read().env.clone() };
++    let encryption_key = crate::domain::crypto::generate_encryption_key();
++    let mut flow = session.auth().from_fork().with_code().await;
++    if let WithCodeFlow::Poll(ref pending) = flow {
++        let url = build_web_login_url(&env, pending.code(), &encryption_key, "macos-pass")?;
++        event_handler.on_web_login_url_generated(&url).await?;
++    }
++    for attempt in 0..=MAX_POLL_ATTEMPTS {
++        match flow {
++            WithCodeFlow::Ok(authenticated, payload) => {
++                let credentials = authenticated.remove_auth().await
++                    .ok_or_else(|| anyhow!("Missing fork credentials"))?;
++                let payload = Zeroizing::new(payload.ok_or_else(|| anyhow!("Missing fork payload"))?);
++                let session_payload = decrypt_payload(&encryption_key,
++                    &base64::engine::general_purpose::STANDARD.encode(&*payload))?;
++                return Ok(WebLoginResult { credentials, session_payload });
++            }
++            WithCodeFlow::Failed { reason, .. } => {
++                let error: muon::Error = reason.into();
++                return Err(error.into());
++            }
++            WithCodeFlow::Poll(pending) => {
++                if attempt == MAX_POLL_ATTEMPTS { break; }
++                event_handler.on_poll_progress(attempt + 1, MAX_POLL_ATTEMPTS).await?;
++                flow = pending.poll().await;
++                if matches!(flow, WithCodeFlow::Poll(_)) {
++                    time.sleep(core::time::Duration::from_secs(POLL_INTERVAL_SECONDS)).await;
++                }
++            }
++        }
++    }
++    Err(anyhow!("Desktop authentication timed out"))
++}
++
++#[cfg(test)]
++mod protonx_tests {
++    use super::*;
++    #[test]
++    fn desktop_fork_targets_desktop_product_and_keeps_key_in_fragment() {
++        let env = Environment::from(muon::env::Prod::default());
++        let key = [42u8; 32];
++        for child in ["cli-pass", "macos-pass"] {
++            let url = build_web_login_url(&env, "SYNTHETIC-CODE", &key, child).unwrap();
++            let (public_url, fragment) = url.split_once('#').unwrap();
++            assert_eq!(public_url, "https://account.proton.me/desktop/login?app=pass");
++            let payload = urlencoding::decode(fragment.strip_prefix("payload=").unwrap()).unwrap();
++            assert_eq!(payload, format!("0:SYNTHETIC-CODE:{}:{child}", base64::engine::general_purpose::STANDARD.encode(key)));
++        }
++    }
++
++    #[test]
++    fn desktop_fork_payload_roundtrip_and_tamper_rejection() {
++        let key = [42u8; 32];
++        let nonce_bytes = [24u8; 16];
++        type Cipher = AesGcm<Aes256, U16>;
++        let cipher = Cipher::new(&Key::<Cipher>::try_from(key.as_slice()).unwrap());
++        let encrypted = cipher.encrypt(&Nonce::<U16>::try_from(nonce_bytes.as_slice()).unwrap(),
++            br#"{"keyPassword":"synthetic-passphrase"}"#.as_slice()).unwrap();
++        let mut payload = nonce_bytes.to_vec();
++        payload.extend(encrypted);
++        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
++        assert_eq!(decrypt_payload(&key, &encoded).unwrap().key_password, "synthetic-passphrase");
++        *payload.last_mut().unwrap() ^= 1;
++        assert!(decrypt_payload(&key, &base64::engine::general_purpose::STANDARD.encode(payload)).is_err());
++        assert!(decrypt_payload(&key, "c2hvcnQ=").is_err());
++    }
++}
+diff --git a/pass/src/item/alias/mod.rs b/pass/src/item/alias/mod.rs
+index 867cd26..d012ef3 100644
+--- a/pass/src/item/alias/mod.rs
++++ b/pass/src/item/alias/mod.rs
+@@ -19,3 +19,5 @@
+ 
+ pub mod create;
+ mod options;
++#[cfg(feature = "protonx-native")]
++pub mod native;
+diff --git a/pass/src/item/alias/native.rs b/pass/src/item/alias/native.rs
+new file mode 100644
+index 0000000..765d0d0
+--- /dev/null
++++ b/pass/src/item/alias/native.rs
+@@ -0,0 +1,345 @@
++// Copyright (c) 2026 ProtonX contributors. GPL-3.0-or-later.
++// Desktop adapter for Proton's existing alias endpoint and encrypted item path.
++use super::create::CreatedAliasItem;
++use crate::domain::{AliasItem, ItemContent, ShareId};
++use crate::item::create::common::{CreateItemRequest, CreateItemResponse};
++use crate::permission::PermissionAction;
++use crate::{PassClient, PassClientContext};
++use anyhow::{Result, ensure};
++use muon::POST;
++use serde::{Deserialize, Serialize};
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct NativeAliasDraft {
++    pub title: String,
++    pub note: String,
++    pub prefix: String,
++    pub suffix: String,
++    pub signed_suffix: String,
++    pub mailbox_id: i64,
++}
++impl NativeAliasDraft {
++    pub fn validate(&self) -> Result<()> {
++        ensure!(
++            !self.title.trim().is_empty()
++                && self.title.len() <= 256
++                && !self.title.chars().any(char::is_control),
++            "Invalid alias title"
++        );
++        ensure!(
++            self.note.len() <= 16384 && self.mailbox_id > 0,
++            "Invalid alias details"
++        );
++        proton_pass_common::alias_prefix::validate_alias_prefix(&self.prefix)
++            .map_err(|_| anyhow::anyhow!("Invalid alias prefix"))?;
++        ensure!(
++            !self.signed_suffix.is_empty()
++                && self.signed_suffix.len() <= 8192
++                && !self.signed_suffix.chars().any(char::is_control),
++            "Invalid alias suffix capability"
++        );
++        let email = format!("{}{}", self.prefix, self.suffix);
++        ensure!(
++            valid_email(&email)
++                && self.suffix.len() <= 280
++                && (self.suffix.starts_with('.') || self.suffix.starts_with('@')),
++            "Invalid alias suffix"
++        );
++        Ok(())
++    }
++}
++pub fn valid_email(value: &str) -> bool {
++    value.len() <= 320
++        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
++        && value.split('@').count() == 2
++        && value.split('@').all(|s| !s.is_empty())
++}
++#[derive(Serialize, Deserialize)]
++struct AliasRequest {
++    #[serde(rename = "Prefix")]
++    prefix: String,
++    #[serde(rename = "SignedSuffix")]
++    signed_suffix: String,
++    #[serde(rename = "MailboxIDs")]
++    mailbox_ids: Vec<i64>,
++    #[serde(rename = "Item")]
++    item: CreateItemRequest,
++}
++impl<C: PassClientContext> PassClient<C> {
++    pub async fn native_alias_options(&self, share: &ShareId) -> Result<serde_json::Value> {
++        self.not_personal_access_token_guard()?;
++        self.action_guard(PermissionAction::CreateAlias {
++            share_id: share.clone(),
++        })
++        .await?;
++        let options = self.get_alias_options(share).await?;
++        ensure!(
++            options.suffixes.len() <= 100 && options.mailboxes.len() <= 100,
++            "Alias options exceed bounds"
++        );
++        let suffixes: Vec<_> = options
++            .suffixes
++            .into_iter()
++            .filter(|s| {
++                valid_email(&format!("alias{}", s.suffix))
++                    && (s.suffix.starts_with('.') || s.suffix.starts_with('@'))
++                    && s.suffix.len() <= 280
++                    && !s.signed_suffix.is_empty()
++                    && s.signed_suffix.len() <= 8192
++            })
++            .map(|s| serde_json::json!({"suffix":s.suffix,"signed_suffix":s.signed_suffix}))
++            .collect();
++        let mailboxes: Vec<_> = options
++            .mailboxes
++            .into_iter()
++            .filter(|m| m.id > 0 && valid_email(&m.email))
++            .map(|m| serde_json::json!({"id":m.id,"email":m.email}))
++            .collect();
++        ensure!(
++            !suffixes.is_empty() && !mailboxes.is_empty(),
++            "No alias options available"
++        );
++        Ok(serde_json::json!({"suffixes":suffixes,"mailboxes":mailboxes}))
++    }
++    pub async fn create_native_alias(
++        &self,
++        share: &ShareId,
++        draft: NativeAliasDraft,
++    ) -> Result<CreatedAliasItem> {
++        draft.validate()?;
++        self.not_personal_access_token_guard()?;
++        // Recheck current vault permissions, organization policy and alias quota.
++        self.action_guard(PermissionAction::CreateAlias {
++            share_id: share.clone(),
++        })
++        .await?;
++        let options = self.get_alias_options(share).await?;
++        ensure!(
++            options.mailboxes.iter().any(|m| m.id == draft.mailbox_id),
++            "Alias mailbox is unavailable"
++        );
++        let item = self
++            .create_item_request(
++                share,
++                &draft.title,
++                &draft.note,
++                ItemContent::Alias(AliasItem),
++                None,
++            )
++            .await?;
++        // SignedSuffix is the exact server capability shown in the preview. The
++        // server validates it; fetching a new random suffix must not replace it.
++        let request = AliasRequest {
++            prefix: draft.prefix,
++            signed_suffix: draft.signed_suffix,
++            mailbox_ids: vec![draft.mailbox_id],
++            item,
++        };
++        let response = self
++            .send(POST!("/pass/v1/share/{share}/alias/custom").body_json(request)?)
++            .await?;
++        let response: CreateItemResponse = assert_response!(response);
++        self.clear_items_cache(share).await;
++        let email = response
++            .item
++            .alias_email
++            .ok_or_else(|| anyhow::anyhow!("Missing created alias"))?;
++        ensure!(valid_email(&email), "Invalid created alias");
++        Ok(CreatedAliasItem {
++            alias: email,
++            item_id: crate::domain::ItemId::new(response.item.item_id),
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn draft() -> NativeAliasDraft {
++        NativeAliasDraft {
++            title: "Synthetic shop".into(),
++            note: "Synthetic private note".into(),
++            prefix: "shop".into(),
++            suffix: ".demo@example.invalid".into(),
++            signed_suffix: "original-signed-capability".into(),
++            mailbox_id: 42,
++        }
++    }
++    fn alias_options(api: &crate::test_tools::ProtonAPI) {
++        use crate::test_tools::*;
++        api.handler_with_method(Method::GET,"/pass/v1/share/synthetic/alias/options", |_| success(serde_json::json!({"Options":{"CanCreateAlias":true,"Suffixes":[{"Suffix":".fresh@example.invalid","SignedSuffix":"fresh-capability"}],"Mailboxes":[{"ID":42,"Email":"alex@example.invalid"}]}})));
++    }
++    #[muon_test::test]
++    async fn native_alias_encrypts_title_note_and_uses_exact_selected_capability(
++        server: muon_test::Server,
++    ) {
++        use crate::domain::{
++            ItemData,
++            crypto::{EncryptionTag, decrypt},
++        };
++        use crate::test_tools::*;
++        let (raw, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw, &api, crate::PlanType::Plus).await;
++        setup_vault_share(&api, "synthetic");
++        setup_share_keys(&api, "synthetic");
++        alias_options(&api);
++        let options = client
++            .native_alias_options(&ShareId::new("synthetic".into()))
++            .await
++            .unwrap();
++        assert_eq!(options["mailboxes"][0]["email"], "alex@example.invalid");
++        // The mock consumes handlers once; creation performs fresh reads.
++        setup_user_access(&api, crate::PlanType::Plus);
++        setup_vault_share(&api, "synthetic");
++        alias_options(&api);
++        let written = api.handler_with_method(Method::POST,"/pass/v1/share/synthetic/alias/custom", |_| success(serde_json::json!({"Item":{"ItemID":"created","Revision":1,"ContentFormatVersion":1,"KeyRotation":1,"Content":"","State":1,"Flags":0,"AliasEmail":"shop.demo@example.invalid","CreateTime":0,"ModifyTime":0}})));
++        let recorder = api.new_recorder();
++        let result = client
++            .create_native_alias(&ShareId::new("synthetic".into()), draft())
++            .await
++            .unwrap();
++        assert_hit!(written);
++        assert_eq!(result.alias, "shop.demo@example.invalid");
++        let request: AliasRequest = last_request!(recorder);
++        assert_eq!(request.prefix, "shop");
++        assert_eq!(request.mailbox_ids, vec![42]);
++        assert_eq!(request.signed_suffix, "original-signed-capability");
++        let key = decrypt(
++            &crate::utils::b64_decode(&request.item.item_key).unwrap(),
++            &TEST_SHARE_KEY,
++            EncryptionTag::ItemKey,
++        )
++        .unwrap();
++        let bytes = decrypt(
++            &crate::utils::b64_decode(&request.item.content).unwrap(),
++            &key,
++            EncryptionTag::ItemContent,
++        )
++        .unwrap();
++        let item = ItemData::deserialize(&bytes).unwrap();
++        assert_eq!(item.title, "Synthetic shop");
++        assert_eq!(item.note, "Synthetic private note");
++        assert!(matches!(item.content, ItemContent::Alias(_)));
++    }
++    #[muon_test::test]
++    async fn native_alias_refuses_mailbox_removed_since_preview(server: muon_test::Server) {
++        use crate::test_tools::*;
++        let (raw, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw, &api, crate::PlanType::Plus).await;
++        setup_vault_share(&api, "synthetic");
++        alias_options(&api);
++        let written = api.handler_with_method(
++            Method::POST,
++            "/pass/v1/share/synthetic/alias/custom",
++            |_| success_code(),
++        );
++        let mut draft = draft();
++        draft.mailbox_id = 99;
++        assert!(
++            client
++                .create_native_alias(&ShareId::new("synthetic".into()), draft)
++                .await
++                .is_err()
++        );
++        assert_not_hit!(written);
++    }
++    #[muon_test::test]
++    async fn native_alias_preserves_plan_quota_before_options_and_write(server: muon_test::Server) {
++        use crate::test_tools::*;
++        let (raw, api) = server.client::<()>();
++        let client = make_test_pass_client(raw, &api).await;
++        setup_user_access_with_limits(&api, None, Some(0), None, crate::PlanType::Free);
++        setup_vault_share(&api, "synthetic");
++        api.handler_with_method(Method::GET, "/pass/v1/share/synthetic/item", |_| {
++            success(serde_json::json!({"Items":{"RevisionsData":[],"LastToken":null}}))
++        });
++        let options = api.handler_with_method(
++            Method::GET,
++            "/pass/v1/share/synthetic/alias/options",
++            |_| success_code(),
++        );
++        let written = api.handler_with_method(
++            Method::POST,
++            "/pass/v1/share/synthetic/alias/custom",
++            |_| success_code(),
++        );
++        let error = client
++            .create_native_alias(&ShareId::new("synthetic".into()), draft())
++            .await
++            .unwrap_err();
++        assert!(format!("{error:#}").contains("Cannot create a new alias (0/0)"));
++        assert_not_hit!(options);
++        assert_not_hit!(written);
++    }
++    #[test]
++    fn native_alias_input_is_bounded_and_uses_upstream_prefix_rules() {
++        let mut draft = NativeAliasDraft {
++            title: "Synthetic shop".into(),
++            note: "Demo".into(),
++            prefix: "shop".into(),
++            suffix: ".demo@example.invalid".into(),
++            signed_suffix: "synthetic-capability".into(),
++            mailbox_id: 1,
++        };
++        assert!(draft.validate().is_ok());
++        for prefix in ["", ".shop", "shop.", "two..dots", "BAD", "with space"] {
++            draft.prefix = prefix.into();
++            assert!(draft.validate().is_err());
++        }
++        draft.prefix = "shop".into();
++        draft.mailbox_id = 0;
++        assert!(draft.validate().is_err());
++        draft.mailbox_id = 1;
++        draft.note = "a".repeat(16385);
++        assert!(draft.validate().is_err());
++    }
++    #[muon_test::test]
++    async fn native_alias_refuses_readonly_share_before_options_or_write(
++        server: muon_test::Server,
++    ) {
++        use crate::domain::{PermissionFlag, TargetType};
++        use crate::test_tools::*;
++        let (raw, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw, &api, crate::PlanType::Plus).await;
++        let share = crate::share::list::ShareResponse {
++            share_id: "readonly".into(),
++            address_id: TEST_ADDRESS_ID.into(),
++            vault_id: TEST_VAULT_ID.into(),
++            target_type: TargetType::Vault.value(),
++            target_id: TEST_VAULT_ID.into(),
++            owner: false,
++            permission: PermissionFlag::Read.value(),
++            share_role_id: "3".into(),
++            content: None,
++            content_key_rotation: None,
++            content_format_version: None,
++            expiration_time: None,
++            create_time: 0,
++            group_id: None,
++        };
++        api.handler_with_method(Method::GET, "/pass/v1/share/readonly", move |_| {
++            success(share.clone())
++        });
++        let options =
++            api.handler_with_method(Method::GET, "/pass/v1/share/readonly/alias/options", |_| {
++                success_code()
++            });
++        let write =
++            api.handler_with_method(Method::POST, "/pass/v1/share/readonly/alias/custom", |_| {
++                success_code()
++            });
++        let draft = NativeAliasDraft {
++            title: "Synthetic".into(),
++            note: "".into(),
++            prefix: "shop".into(),
++            suffix: ".demo@example.invalid".into(),
++            signed_suffix: "synthetic".into(),
++            mailbox_id: 1,
++        };
++        let id = ShareId::new("readonly".into());
++        assert!(client.create_native_alias(&id, draft).await.is_err());
++        assert_not_hit!(options);
++        assert_not_hit!(write);
++    }
++}
+diff --git a/pass/src/item/alias/options.rs b/pass/src/item/alias/options.rs
+index 0df6dd1..f8e7222 100644
+--- a/pass/src/item/alias/options.rs
++++ b/pass/src/item/alias/options.rs
+@@ -26,6 +26,8 @@ use muon::GET;
+ pub(crate) struct AliasMailbox {
+     #[serde(rename = "ID")]
+     pub id: i64,
++    #[serde(rename = "Email", default)]
++    pub email: String,
+ }
+ 
+ #[derive(serde::Deserialize)]
+diff --git a/pass/src/item/create/login.rs b/pass/src/item/create/login.rs
+index ea36cc9..f272454 100644
+--- a/pass/src/item/create/login.rs
++++ b/pass/src/item/create/login.rs
+@@ -178,4 +178,116 @@ mod tests {
+         assert_eq!(1, login_item.urls.len());
+         assert_eq!(ITEM_WEBSITE, login_item.urls[0]);
+     }
++    #[cfg(feature = "protonx-native")]
++    #[muon_test::test]
++    async fn test_create_native_login_with_notes_and_custom_fields(server: muon_test::Server) {
++        let (raw_client, api) = server.client::<()>();
++        const ITEM_TITLE: &str = "MyItem";
++        const ITEM_EMAIL: &str = "my@item.email.local";
++        const ITEM_USERNAME: &str = "MyUsername";
++        const ITEM_PASSWORD: &str = "MyPassword";
++        const ITEM_WEBSITE: &str = "http://example.local";
++        const SHARE_ID: &str = "MyShareID";
++        const ITEM_ID: &str = "MyItemID";
++
++        let client = make_test_pass_client_with_setup(raw_client, &api, PlanType::Plus).await;
++        setup_share_keys(&api, SHARE_ID);
++        setup_vault_share(&api, SHARE_ID);
++
++        let handled = api.handler_with_method(
++            Method::POST,
++            format!("/pass/v1/share/{SHARE_ID}/item"),
++            move |_| {
++                success(CreateItemResponse {
++                    item: ItemRevision {
++                        item_id: ITEM_ID.to_string(),
++                        revision: 0,
++                        content_format_version: 0,
++                        key_rotation: 0,
++                        content: "".to_string(),
++                        item_key: None,
++                        state: 0,
++                        flags: 0,
++                        alias_email: None,
++                        create_time: 0,
++                        modify_time: 0,
++                        folder_id: None,
++                    },
++                })
++            },
++        );
++
++        let recorder = api.new_recorder();
++        let item_id = client
++            .create_native_item(
++                &share_id!(SHARE_ID),
++                ItemData::new(
++                    ITEM_TITLE.to_string(),
++                    "Synthetic login note".to_string(),
++                    "synthetic-uuid".to_string(),
++                    crate::domain::ItemContent::Login(crate::domain::LoginItem {
++                        email: ITEM_EMAIL.to_string(),
++                        username: ITEM_USERNAME.to_string(),
++                        password: ITEM_PASSWORD.to_string(),
++                        urls: vec![ITEM_WEBSITE.to_string(), "https://example.org".to_string()],
++                        totp_uri: String::new(),
++                        passkeys: vec![],
++                        autofill_urls: vec![],
++                    }),
++                    vec![crate::domain::ItemExtraField {
++                        name: "Recovery".to_string(),
++                        content: crate::domain::ItemExtraFieldContent::Hidden(
++                            "SYNTHETIC-CUSTOM".to_string(),
++                        ),
++                    }],
++                )
++                .unwrap(),
++            )
++            .await
++            .expect("Should be able to create the item");
++
++        assert_hit!(handled);
++
++        assert_eq!(ITEM_ID, item_id.value());
++
++        let request: CreateItemRequest = last_request!(recorder);
++
++        // Check item is properly encrypted and contains the right contents
++        let decoded_encrypted_item_key = crate::utils::b64_decode(&request.item_key).unwrap();
++        let decrypted_item_key = crate::domain::crypto::decrypt(
++            &decoded_encrypted_item_key,
++            &TEST_SHARE_KEY,
++            EncryptionTag::ItemKey,
++        )
++        .expect("Should be able to decrypt item key");
++        assert_eq!(32, decrypted_item_key.len());
++
++        let decoded_item_content = crate::utils::b64_decode(&request.content).unwrap();
++        let decrypted_item_content = crate::domain::crypto::decrypt(
++            &decoded_item_content,
++            &decrypted_item_key,
++            EncryptionTag::ItemContent,
++        )
++        .expect("Should be able to decrypt item content");
++
++        let parsed_item_content = ItemData::deserialize(&decrypted_item_content)
++            .expect("Should be able to deserialize ItemData");
++        assert_eq!(ITEM_TITLE, parsed_item_content.title);
++
++        assert_eq!(parsed_item_content.note, "Synthetic login note");
++        assert_eq!(
++            parsed_item_content.extra_fields[0].content,
++            crate::domain::ItemExtraFieldContent::Hidden("SYNTHETIC-CUSTOM".to_string())
++        );
++        let login_item = match parsed_item_content.content {
++            ItemContent::Login(login_item) => login_item,
++            _ => panic!("Should be able a Login"),
++        };
++
++        assert_eq!(ITEM_EMAIL, login_item.email);
++        assert_eq!(ITEM_USERNAME, login_item.username);
++        assert_eq!(ITEM_PASSWORD, login_item.password);
++        assert_eq!(2, login_item.urls.len());
++        assert_eq!(ITEM_WEBSITE, login_item.urls[0]);
++    }
+ }
+diff --git a/pass/src/item/create/mod.rs b/pass/src/item/create/mod.rs
+index 1bd2057..afe12fe 100644
+--- a/pass/src/item/create/mod.rs
++++ b/pass/src/item/create/mod.rs
+@@ -30,6 +30,48 @@ pub mod note;
+ pub mod ssh_key;
+ pub mod wifi;
+ 
++// Native forms reuse the standard single-item request/encryption path.
++#[cfg(feature = "protonx-native")]
++impl<C: crate::PassClientContext> crate::PassClient<C> {
++    pub async fn create_native_item(
++        &self,
++        share_id: &crate::domain::ShareId,
++        content: crate::domain::ItemData,
++    ) -> anyhow::Result<crate::domain::ItemId> {
++        use crate::domain::ItemContent;
++        anyhow::ensure!(
++            matches!(
++                &content.content,
++                ItemContent::Login(_) | ItemContent::Note(_)
++            ),
++            "Native creation supports logins and notes"
++        );
++        self.action_guard(crate::permission::PermissionAction::CreateItem {
++            share_id: share_id.clone(),
++        })
++        .await?;
++        let request = self
++            .create_item_request_from_data(share_id, content, None)
++            .await?;
++        self.send_create_item_request(share_id, request).await
++    }
++    pub async fn update_native_item(
++        &self,
++        share_id: &crate::domain::ShareId,
++        item_id: &crate::domain::ItemId,
++        content: crate::domain::ItemData,
++        expected_revision: u64,
++    ) -> anyhow::Result<()> {
++        self.action_guard(crate::permission::PermissionAction::UpdateItem {
++            share_id: share_id.clone(),
++            item_id: item_id.clone(),
++        })
++        .await?;
++        self.update_item_checked(share_id, item_id, content, Some(expected_revision))
++            .await
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub(crate) struct ItemCreatedEvent {
+     pub item_type: ItemType,
+@@ -46,3 +88,129 @@ impl TelemetryEvent for ItemCreatedEvent {
+         map
+     }
+ }
++
++#[cfg(all(test, feature = "protonx-native"))]
++mod native_permission_tests {
++    use crate::domain::{
++        ItemContent, ItemData, ItemId, NoteItem, PermissionFlag, ShareId, TargetType,
++    };
++    use crate::test_tools::*;
++    use crate::{PassClient, PlanType};
++
++    #[muon_test::test]
++    async fn native_create_and_update_refuse_readonly_shares_before_write(
++        server: muon_test::Server,
++    ) {
++        let (raw_client, api) = server.client::<()>();
++        let client: PassClient<_> =
++            make_test_pass_client_with_setup(raw_client, &api, PlanType::Plus).await;
++        let share = crate::share::list::ShareResponse {
++            share_id: "readonly".into(),
++            address_id: TEST_ADDRESS_ID.into(),
++            vault_id: TEST_VAULT_ID.into(),
++            target_type: TargetType::Vault.value(),
++            target_id: TEST_VAULT_ID.into(),
++            owner: false,
++            permission: PermissionFlag::Read.value(),
++            share_role_id: "3".into(),
++            content: None,
++            content_key_rotation: None,
++            content_format_version: None,
++            expiration_time: None,
++            create_time: 0,
++            group_id: None,
++        };
++        api.handler_with_method(Method::GET, "/pass/v1/share/readonly", move |_| {
++            success(share.clone())
++        });
++        let create = api.handler_with_method(Method::POST, "/pass/v1/share/readonly/item", |_| {
++            success_code()
++        });
++        let update = api.handler_with_method(
++            Method::PUT,
++            "/pass/v1/share/readonly/item/synthetic",
++            |_| success_code(),
++        );
++        let content = ItemData::new(
++            "Synthetic".into(),
++            "Demo".into(),
++            "synthetic".into(),
++            ItemContent::Note(NoteItem),
++            vec![],
++        )
++        .unwrap();
++        let share_id = ShareId::new("readonly".into());
++        assert!(
++            client
++                .create_native_item(&share_id, content.clone())
++                .await
++                .is_err()
++        );
++        assert!(
++            client
++                .update_native_item(&share_id, &ItemId::new("synthetic".into()), content, 0)
++                .await
++                .is_err()
++        );
++        assert_not_hit!(create);
++        assert_not_hit!(update);
++    }
++    #[muon_test::test]
++    async fn native_update_refuses_changed_revision_before_encryption_or_write(
++        server: muon_test::Server,
++    ) {
++        let (raw_client, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw_client, &api, PlanType::Plus).await;
++        setup_vault_share(&api, "synthetic-share");
++        api.handler_with_method(
++            Method::GET,
++            "/pass/v1/share/synthetic-share/item/synthetic",
++            |_| {
++                success(crate::item::get_one::GetItemResponse {
++                    item: crate::item::list::ItemRevision {
++                        item_id: "synthetic".into(),
++                        revision: 6,
++                        content_format_version: 1,
++                        key_rotation: 0,
++                        content: "not-encrypted-on-purpose".into(),
++                        item_key: None,
++                        state: crate::domain::ItemState::Active as u8,
++                        flags: 0,
++                        alias_email: None,
++                        create_time: 0,
++                        modify_time: 0,
++                        folder_id: None,
++                    },
++                })
++            },
++        );
++        let update = api.handler_with_method(
++            Method::PUT,
++            "/pass/v1/share/synthetic-share/item/synthetic",
++            |_| success_code(),
++        );
++        let content = ItemData::new(
++            "Synthetic".into(),
++            "Demo".into(),
++            "synthetic".into(),
++            ItemContent::Note(NoteItem),
++            vec![],
++        )
++        .unwrap();
++        let error = client
++            .update_native_item(
++                &ShareId::new("synthetic-share".into()),
++                &ItemId::new("synthetic".into()),
++                content,
++                5,
++            )
++            .await
++            .unwrap_err();
++        assert!(
++            error
++                .downcast_ref::<crate::NativeRevisionConflict>()
++                .is_some()
++        );
++        assert_not_hit!(update);
++    }
++}
+diff --git a/pass/src/item/get_one.rs b/pass/src/item/get_one.rs
+index c26909b..bbe8a0a 100644
+--- a/pass/src/item/get_one.rs
++++ b/pass/src/item/get_one.rs
+@@ -35,6 +35,8 @@ use pass_derive::sdk_export;
+ pub struct ItemDetails {
+     pub item: Item,
+     pub attachments: Vec<ItemAttachment>,
++    #[cfg(feature = "protonx-native")]
++    pub revision: u64,
+ }
+ 
+ #[derive(Debug, serde::Deserialize, serde::Serialize)]
+@@ -93,6 +95,8 @@ impl<C: PassClientContext> PassClient<C> {
+             .await
+             .context("Error fetching item")?;
+ 
++        #[cfg(feature = "protonx-native")]
++        let revision = item_revision.revision;
+         let opened = self
+             .open_items(share_id, vec![item_revision])
+             .await
+@@ -107,7 +111,12 @@ impl<C: PassClientContext> PassClient<C> {
+             .await
+             .context("Error fetching attachments")?;
+ 
+-        Ok(ItemDetails { item, attachments })
++        Ok(ItemDetails {
++            item,
++            attachments,
++            #[cfg(feature = "protonx-native")]
++            revision,
++        })
+     }
+ 
+     async fn retrieve_attachments(
+diff --git a/pass/src/item/list.rs b/pass/src/item/list.rs
+index 9f348dd..78cf312 100644
+--- a/pass/src/item/list.rs
++++ b/pass/src/item/list.rs
+@@ -171,7 +171,7 @@ impl<C: PassClientContext> PassClient<C> {
+             .collect())
+     }
+ 
+-    async fn fetch_items(&self, share_id: &ShareId) -> Result<Vec<ItemRevision>> {
++    pub(crate) async fn fetch_items(&self, share_id: &ShareId) -> Result<Vec<ItemRevision>> {
+         let mut items = Vec::new();
+         let mut pagination = SincePagination::default();
+         loop {
+diff --git a/pass/src/item/mod.rs b/pass/src/item/mod.rs
+index 34f94c4..2900fc3 100644
+--- a/pass/src/item/mod.rs
++++ b/pass/src/item/mod.rs
+@@ -18,6 +18,8 @@
+  */
+ 
+ mod alias;
++#[cfg(feature = "protonx-native")]
++pub use alias::native::NativeAliasDraft;
+ pub(crate) mod create;
+ mod delete;
+ mod download_attachment;
+@@ -29,8 +31,15 @@ mod members;
+ mod r#move;
+ mod move_to_folder;
+ mod open;
++#[cfg(feature = "protonx-native")]
++mod native_offline;
++#[cfg(feature = "protonx-native")]
++pub use native_offline::NativeOfflineItem;
+ #[allow(dead_code)]
+ mod revisions;
+ mod share;
+ mod trash;
+ mod update;
++
++#[cfg(feature = "protonx-native")]
++pub use update::NativeRevisionConflict;
+diff --git a/pass/src/item/native_offline.rs b/pass/src/item/native_offline.rs
+new file mode 100644
+index 0000000..9c2c8b5
+--- /dev/null
++++ b/pass/src/item/native_offline.rs
+@@ -0,0 +1,192 @@
++// Copyright (c) 2026 ProtonX contributors. GPL-3.0-or-later.
++// Persistent representation retains Proton's encrypted item content. Item keys
++// and metadata must only be stored inside the existing SQLCipher database.
++use crate::domain::{
++    FolderId, Item, ItemData, ItemFlag, ItemId, ItemState, ShareId, VaultId, crypto,
++};
++use crate::{PassClient, PassClientContext};
++use anyhow::{Context, Result, ensure};
++use serde::{Deserialize, Serialize};
++use std::collections::HashMap;
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct NativeOfflineItem {
++    pub id: ItemId,
++    pub share_id: ShareId,
++    pub vault_id: VaultId,
++    pub revision: u64,
++    pub key_rotation: u8,
++    pub encrypted_content: String,
++    pub item_key: Vec<u8>,
++    pub state: ItemState,
++    pub flags: Vec<ItemFlag>,
++    pub create_time: jiff::civil::DateTime,
++    pub modify_time: jiff::civil::DateTime,
++    pub folder_id: Option<FolderId>,
++    pub alias_email: Option<String>,
++}
++
++impl Drop for NativeOfflineItem {
++    fn drop(&mut self) {
++        use zeroize::Zeroize;
++        self.item_key.zeroize();
++    }
++}
++
++impl NativeOfflineItem {
++    /// Opens exactly one record without network access, using Proton's crypto
++    /// and protobuf parser. No attachment files/metadata are downloaded offline.
++    pub fn open(&self) -> Result<Item> {
++        ensure!(
++            self.item_key.len() == crypto::KEY_LENGTH,
++            "Invalid saved item key"
++        );
++        let encrypted = crate::utils::b64_decode(&self.encrypted_content)?;
++        let data = zeroize::Zeroizing::new(
++            crypto::decrypt(
++                &encrypted,
++                &self.item_key,
++                crypto::EncryptionTag::ItemContent,
++            )
++            .map_err(|_| anyhow::anyhow!("Could not decrypt saved item"))?,
++        );
++        let content = ItemData::deserialize(&data).context("Unsupported saved item")?;
++        Ok(Item {
++            id: self.id.clone(),
++            share_id: self.share_id.clone(),
++            vault_id: self.vault_id.clone(),
++            content,
++            state: self.state,
++            flags: self.flags.clone(),
++            create_time: self.create_time,
++            modify_time: self.modify_time,
++            folder_id: self.folder_id.clone(),
++            alias_email: self.alias_email.clone(),
++        })
++    }
++}
++
++impl<C: PassClientContext> PassClient<C> {
++    /// Single network fetch/decrypt pass shared by native metadata and cache.
++    pub async fn native_snapshot_items(
++        &self,
++        share_id: &ShareId,
++    ) -> Result<Vec<(Item, NativeOfflineItem)>> {
++        let revisions = self.fetch_items(share_id).await?;
++        if revisions.is_empty() {
++            return Ok(vec![]);
++        }
++        let count = revisions.len();
++        let mut originals: HashMap<_, _> = revisions
++            .iter()
++            .map(|r| (r.item_id.clone(), r.clone()))
++            .collect();
++        ensure!(originals.len() == count, "Duplicate server item IDs");
++        let opened = self.open_items(share_id, revisions).await?;
++        ensure!(opened.len() == count, "Incomplete decrypted snapshot");
++        let mut result = Vec::with_capacity(count);
++        for entry in opened {
++            let item = entry.item;
++            let original = originals
++                .remove(item.id.value())
++                .context("Inconsistent item snapshot")?;
++            ensure!(
++                entry.item_key.key_rotation == original.key_rotation,
++                "Inconsistent key rotation"
++            );
++            let saved = NativeOfflineItem {
++                id: item.id.clone(),
++                share_id: item.share_id.clone(),
++                vault_id: item.vault_id.clone(),
++                revision: original.revision,
++                key_rotation: original.key_rotation,
++                encrypted_content: original.content,
++                item_key: entry.item_key.key.as_ref().to_vec(),
++                state: item.state,
++                flags: item.flags.clone(),
++                create_time: item.create_time,
++                modify_time: item.modify_time,
++                folder_id: item.folder_id.clone(),
++                alias_email: item.alias_email.clone(),
++            };
++            result.push((item, saved));
++        }
++        Ok(result)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::PlanType;
++    use crate::test_tools::*;
++
++    #[muon_test::test]
++    async fn native_snapshot_retains_original_ciphertext_and_rotation_for_local_selected_read(
++        server: muon_test::Server,
++    ) {
++        let (raw, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw, &api, PlanType::Plus).await;
++        setup_vault_share(&api, "share");
++        setup_share_keys(&api, "share");
++        let content = create_random_item();
++        let encrypted = encrypt_item_contents(content.clone());
++        let cipher = crate::utils::b64_encode(&encrypted.encrypted_contents);
++        let revision = ItemRevisionBuilder::new("item".into())
++            .with_content(cipher.clone())
++            .with_item_key(Some(crate::utils::b64_encode(
++                &encrypted.encrypted_item_key,
++            )))
++            .with_state(ItemState::Active as u8)
++            .build();
++        let expected_revision = revision.revision;
++        let handled = api.handler_with_method(Method::GET, "/pass/v1/share/share/item", move |_| {
++            success(serde_json::json!({"Items": {"RevisionsData": [revision.clone()], "LastToken": null}}))
++        });
++        let records = client
++            .native_snapshot_items(&share_id!("share"))
++            .await
++            .unwrap();
++        assert_hit!(handled);
++        assert_eq!(records.len(), 1);
++        let (opened, saved) = &records[0];
++        assert_eq!(opened.content, content);
++        assert_eq!(saved.encrypted_content, cipher);
++        assert_eq!(saved.revision, expected_revision);
++        let local = saved.open().unwrap();
++        assert_eq!(local.content, content);
++        assert_eq!(local.id, opened.id);
++        assert_eq!(local.vault_id, opened.vault_id);
++    }
++
++    #[muon_test::test]
++    async fn native_snapshot_refuses_corrupt_revisions_instead_of_publishing_partial_cache(
++        server: muon_test::Server,
++    ) {
++        let (raw, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw, &api, PlanType::Plus).await;
++        setup_vault_share(&api, "share");
++        setup_share_keys(&api, "share");
++        let encrypted = encrypt_item_contents(create_random_item());
++        let good = ItemRevisionBuilder::new("good".into())
++            .with_content(crate::utils::b64_encode(&encrypted.encrypted_contents))
++            .with_item_key(Some(crate::utils::b64_encode(
++                &encrypted.encrypted_item_key,
++            )))
++            .with_state(ItemState::Active as u8)
++            .build();
++        let mut broken = good.clone();
++        broken.item_id = "broken".into();
++        broken.content = "invalid".into();
++        api.handler_with_method(Method::GET, "/pass/v1/share/share/item", move |_| {
++            success(serde_json::json!({"Items": {"RevisionsData": [good.clone(), broken.clone()], "LastToken": null}}))
++        });
++        assert!(
++            client
++                .native_snapshot_items(&share_id!("share"))
++                .await
++                .is_err()
++        );
++    }
++}
+diff --git a/pass/src/item/update.rs b/pass/src/item/update.rs
+index 5d3c0db..469d4f1 100644
+--- a/pass/src/item/update.rs
++++ b/pass/src/item/update.rs
+@@ -60,12 +60,33 @@ impl<C: PassClientContext> PassClient<C> {
+         share_id: &ShareId,
+         item_id: &ItemId,
+         new_content: ItemData,
++    ) -> Result<()> {
++        self.update_item_checked(share_id, item_id, new_content, None)
++            .await
++    }
++
++    pub(crate) async fn update_item_checked(
++        &self,
++        share_id: &ShareId,
++        item_id: &ItemId,
++        new_content: ItemData,
++        expected_revision: Option<u64>,
+     ) -> Result<()> {
+         let item_revision = self
+             .fetch_item_revision(share_id, item_id)
+             .await
+             .context("Error fetching item revision")?;
+ 
++        #[cfg(feature = "protonx-native")]
++        if expected_revision.is_some_and(|expected| expected != item_revision.revision)
++            || (expected_revision.is_some()
++                && item_revision.state != crate::domain::ItemState::Active as u8)
++        {
++            return Err(NativeRevisionConflict.into());
++        }
++        #[cfg(not(feature = "protonx-native"))]
++        let _ = expected_revision;
++
+         let item_type = ItemType::from_content(&new_content.content);
+ 
+         let item_key = self
+@@ -124,3 +145,149 @@ impl<C: PassClientContext> PassClient<C> {
+         Ok(())
+     }
+ }
++
++#[cfg(feature = "protonx-native")]
++#[derive(Debug)]
++pub struct NativeRevisionConflict;
++#[cfg(feature = "protonx-native")]
++impl std::fmt::Display for NativeRevisionConflict {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        formatter.write_str("Item revision changed; reopen before editing")
++    }
++}
++#[cfg(feature = "protonx-native")]
++impl std::error::Error for NativeRevisionConflict {}
++
++#[cfg(all(test, feature = "protonx-native"))]
++mod native_revision_tests {
++    use super::*;
++    use crate::PlanType;
++    use crate::domain::{ItemContent, ItemState, LoginItem};
++    use crate::test_tools::*;
++
++    #[muon_test::test]
++    async fn native_view_then_password_edit_accepts_active_wire_state(server: muon_test::Server) {
++        let (raw_client, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw_client, &api, PlanType::Plus).await;
++        const SHARE: &str = "synthetic-share";
++        const ITEM: &str = "synthetic-login";
++        setup_vault_share(&api, SHARE);
++        setup_share_keys(&api, SHARE);
++        let original = ItemData::new(
++            "Synthetic login".into(),
++            "Synthetic preserved note".into(),
++            "synthetic-uuid".into(),
++            ItemContent::Login(LoginItem {
++                email: "demo@example.com".into(),
++                username: "synthetic-user".into(),
++                password: "Dummy-Test-Only-73".into(),
++                urls: vec!["https://example.com".into()],
++                totp_uri: String::new(),
++                passkeys: vec![],
++                autofill_urls: vec![],
++            }),
++            vec![],
++        )
++        .unwrap();
++        let encrypted = encrypt_item_contents(original.clone());
++        let revision = ItemRevisionBuilder::new(ITEM.into())
++            .with_revision(7)
++            .with_state(ItemState::Active as u8)
++            .with_content(crate::utils::b64_encode(&encrypted.encrypted_contents))
++            .with_item_key(Some(crate::utils::b64_encode(
++                &encrypted.encrypted_item_key,
++            )))
++            .build();
++        setup_item_revision(&api, SHARE, ITEM, revision.clone());
++        let update = api.handler_with_method(
++            Method::PUT,
++            "/pass/v1/share/synthetic-share/item/synthetic-login",
++            |_| success_code(),
++        );
++        // Viewing does not change either the encrypted content or its revision.
++        let details = client
++            .view_item(&ShareId::new(SHARE.into()), &ItemId::new(ITEM.into()))
++            .await
++            .unwrap();
++        assert_eq!(details.revision, 7);
++        let mut changed = details.item.content;
++        if let ItemContent::Login(login) = &mut changed.content {
++            login.password = "Dummy-Test-Only-73!".into();
++        }
++        // Public mock handlers are consumed once; install the next unchanged server read.
++        setup_item_revision(&api, SHARE, ITEM, revision);
++        let recorder = api.new_recorder();
++        client
++            .update_native_item(
++                &ShareId::new(SHARE.into()),
++                &ItemId::new(ITEM.into()),
++                changed.clone(),
++                details.revision,
++            )
++            .await
++            .unwrap();
++        assert_hit!(update);
++        let request: UpdateItemRequest = last_request!(recorder);
++        assert_eq!(request.last_revision, 7);
++        let ciphertext = crate::utils::b64_decode(&request.content).unwrap();
++        let plaintext = crypto::decrypt(
++            &ciphertext,
++            encrypted.item_key.as_ref(),
++            crypto::EncryptionTag::ItemContent,
++        )
++        .unwrap();
++        let decoded = ItemData::deserialize(&plaintext).unwrap();
++        assert_eq!(decoded, changed);
++        assert_eq!(decoded.note, original.note);
++        assert_eq!(decoded.item_uuid, original.item_uuid);
++    }
++
++    #[muon_test::test]
++    async fn native_update_refuses_trash_and_unknown_wire_states_before_write(
++        server: muon_test::Server,
++    ) {
++        let (raw_client, api) = server.client::<()>();
++        let client = make_test_pass_client_with_setup(raw_client, &api, PlanType::Plus).await;
++        setup_vault_share(&api, "synthetic-share");
++        let update = api.handler_with_method(
++            Method::PUT,
++            "/pass/v1/share/synthetic-share/item/synthetic-login",
++            |_| success_code(),
++        );
++        let content = ItemData::new(
++            "Synthetic".into(),
++            "Demo".into(),
++            "synthetic-uuid".into(),
++            ItemContent::Note(crate::domain::NoteItem),
++            vec![],
++        )
++        .unwrap();
++        for wire_state in [0u8, ItemState::Trashed as u8, 3, 255] {
++            setup_user_access(&api, PlanType::Plus);
++            setup_item_revision(
++                &api,
++                "synthetic-share",
++                "synthetic-login",
++                ItemRevisionBuilder::new("synthetic-login".into())
++                    .with_revision(7)
++                    .with_state(wire_state)
++                    .with_content("not-encrypted-on-purpose".into())
++                    .build(),
++            );
++            let error = client
++                .update_native_item(
++                    &ShareId::new("synthetic-share".into()),
++                    &ItemId::new("synthetic-login".into()),
++                    content.clone(),
++                    7,
++                )
++                .await
++                .unwrap_err();
++            assert!(
++                error.downcast_ref::<NativeRevisionConflict>().is_some(),
++                "Synthetic error: {error:#}"
++            );
++        }
++        assert_not_hit!(update);
++    }
++}
+diff --git a/pass/src/lib.rs b/pass/src/lib.rs
+index 5a55781..89f77ca 100644
+--- a/pass/src/lib.rs
++++ b/pass/src/lib.rs
+@@ -84,6 +84,12 @@ pub use domain::{ClientFeatures, LocalKeyProvider};
+ pub use error::{AnyhowErrorExt, SessionInvalidatedError};
+ pub use first_time_setup::FirstTimeSetupKey;
+ pub use folder::create::CreateFolderPayload;
++#[cfg(feature = "protonx-native")]
++pub use item::NativeRevisionConflict;
++#[cfg(feature = "protonx-native")]
++pub use item::NativeOfflineItem;
++#[cfg(feature = "protonx-native")]
++pub use item::NativeAliasDraft;
+ pub use item::create::{credit_card, custom, identity, login, note, ssh_key, wifi};
+ pub use item::find::FindItemQuery;
+ pub use organization::{
